@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.runtime/
+data/
+credentials.json
+src/data/credentials.json
+.cloud_trader_state.json
+.firebase/

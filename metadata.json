@@ -1,0 +1,6 @@
+{
+  "name": "Ayorinde18 Flash loan trading platform",
+  "description": "Ayorinde18 Flash loan trading platform powered by Firebase Firestore backend, real-time live mainnet market sockets across all blockchains, continuous 24/7 automated gas fee wallet deductions, and zero-collateral multi-provider flash loans.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

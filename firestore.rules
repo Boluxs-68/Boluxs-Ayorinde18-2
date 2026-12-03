@@ -1,0 +1,304 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // PILLAR 1 & 2: MASTER GATE & CANONICAL VALIDATION HELPERS
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.uid == "4q0vRfk3c7OKBsfxl7rOGmDRkgW2" ||
+        (request.auth.token.email_verified == true && request.auth.token.email == "ayorinde18@gmail.com") ||
+        request.auth.token.admin == true ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "admin")
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && (
+        request.auth.uid == userId ||
+        (resource != null && resource.data != null && ("firebaseUid" in resource.data) && resource.data.firebaseUid == request.auth.uid) ||
+        (request.auth.token.email_verified == true && request.auth.token.email != null && resource != null && resource.data != null && ("email" in resource.data) && request.auth.token.email == resource.data.email)
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // =========================================================================
+    // PILLAR 4 & 5: SCHEMA & INVARIANT VALIDATORS
+    // =========================================================================
+
+    function isValidUser(userId) {
+      return (!("id" in incoming()) || incoming().id == userId || (userId == "ayorinde18" && incoming().id == "4q0vRfk3c7OKBsfxl7rOGmDRkgW2")) &&
+        (!("name" in incoming()) || (incoming().name is string && incoming().name.size() > 0 && incoming().name.size() <= 150)) &&
+        (!("email" in incoming()) || (incoming().email is string && incoming().email.size() > 0 && incoming().email.size() <= 120)) &&
+        (!("role" in incoming()) || incoming().role in ["admin", "institutional", "retail"]) &&
+        (!("walletAddress" in incoming()) || (incoming().walletAddress is string && incoming().walletAddress.size() > 0 && incoming().walletAddress.size() <= 128)) &&
+        (!("status" in incoming()) || incoming().status in ["approved", "pending", "suspended"]) &&
+        (!("allocatedCapital" in incoming()) || incoming().allocatedCapital is number) &&
+        (!("totalProfitUSDC" in incoming()) || incoming().totalProfitUSDC is number) &&
+        (!("externalWalletAddress" in incoming()) || (incoming().externalWalletAddress is string && incoming().externalWalletAddress.size() <= 128)) &&
+        (!("phoneNumber" in incoming()) || (incoming().phoneNumber is string && incoming().phoneNumber.size() <= 50)) &&
+        (!("authProvider" in incoming()) || (incoming().authProvider is string && incoming().authProvider.size() <= 50)) &&
+        (!("firebaseUid" in incoming()) || (incoming().firebaseUid is string && incoming().firebaseUid.size() <= 128));
+    }
+
+    function isValidExternalWallet(walletId) {
+      return isValidId(walletId) &&
+        (!("address" in incoming()) || (incoming().address is string && incoming().address.size() > 0 && incoming().address.size() <= 128)) &&
+        (!("provider" in incoming()) || (incoming().provider is string && incoming().provider.size() > 0 && incoming().provider.size() <= 100)) &&
+        (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60)) &&
+        (!("connected" in incoming()) || incoming().connected is bool) &&
+        (!("balanceUSDC" in incoming()) || incoming().balanceUSDC is number);
+    }
+
+    function isValidTrade(tradeId) {
+      return isValidId(tradeId) &&
+        (!("id" in incoming()) || incoming().id == tradeId) &&
+        (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 50)) &&
+        (!("pair" in incoming()) || (incoming().pair is string && incoming().pair.size() > 0 && incoming().pair.size() <= 50)) &&
+        (!("flashLoanAmount" in incoming()) || (incoming().flashLoanAmount is number && incoming().flashLoanAmount >= 30000)) &&
+        (!("netProfitUSDC" in incoming()) || incoming().netProfitUSDC is number);
+    }
+
+    function isValidOpportunity(oppId) {
+      return isValidId(oppId) &&
+        (!("id" in incoming()) || incoming().id == oppId) &&
+        (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60)) &&
+        (!("pair" in incoming()) || (incoming().pair is string && incoming().pair.size() > 0 && incoming().pair.size() <= 60)) &&
+        (!("spreadPercent" in incoming()) || incoming().spreadPercent is number);
+    }
+
+    function isValidGasTransaction(txId) {
+      return isValidId(txId) &&
+        (!("walletAddress" in incoming()) || (incoming().walletAddress is string && incoming().walletAddress.size() > 0 && incoming().walletAddress.size() <= 128)) &&
+        (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60)) &&
+        (!("gasCostUSD" in incoming()) || (incoming().gasCostUSD is number && incoming().gasCostUSD >= 0));
+    }
+
+    function isValidPlatformSettings() {
+      return (!("circuitBreakerActive" in incoming()) || incoming().circuitBreakerActive is bool) &&
+        (!("continuousTrading247" in incoming()) || incoming().continuousTrading247 is bool) &&
+        (!("minNetProfitThresholdUSDC" in incoming()) || incoming().minNetProfitThresholdUSDC is number) &&
+        (!("maxGasPerTradeUSD" in incoming()) || incoming().maxGasPerTradeUSD is number);
+    }
+
+    function isValidProfitVault() {
+      return (!("totalProtectedProfitsUSDC" in incoming()) || (incoming().totalProtectedProfitsUSDC is number && incoming().totalProtectedProfitsUSDC >= 0)) &&
+        (!("hotGasReserveUSDC" in incoming()) || (incoming().hotGasReserveUSDC is number && incoming().hotGasReserveUSDC >= 0)) &&
+        (!("autoCompound" in incoming()) || incoming().autoCompound is bool) &&
+        (!("autoCompoundGasPercent" in incoming()) || (incoming().autoCompoundGasPercent is number && incoming().autoCompoundGasPercent >= 0 && incoming().autoCompoundGasPercent <= 100)) &&
+        (!("vaultStatus" in incoming()) || (incoming().vaultStatus is string && incoming().vaultStatus.size() > 0 && incoming().vaultStatus.size() <= 50));
+    }
+
+    function isValidCircuitBreakerAudit(auditId) {
+      return isValidId(auditId) &&
+        (!("id" in incoming()) || incoming().id == auditId) &&
+        (!("status" in incoming()) || incoming().status in ["ACTIVATED", "DISENGAGED"]) &&
+        (!("triggeredBy" in incoming()) || (incoming().triggeredBy is string && incoming().triggeredBy.size() > 0 && incoming().triggeredBy.size() <= 120)) &&
+        (!("reason" in incoming()) || (incoming().reason is string && incoming().reason.size() > 0 && incoming().reason.size() <= 300)) &&
+        (!("affectedChainsCount" in incoming()) || (incoming().affectedChainsCount is number && incoming().affectedChainsCount >= 0)) &&
+        (!("blockHeight" in incoming()) || (incoming().blockHeight is number && incoming().blockHeight >= 0));
+    }
+
+    function isValidDrainAttack(attackId) {
+      return isValidId(attackId) &&
+        (!("attackerType" in incoming()) || (incoming().attackerType is string && incoming().attackerType.size() > 0 && incoming().attackerType.size() <= 100)) &&
+        (!("vectorBlocked" in incoming()) || (incoming().vectorBlocked is string && incoming().vectorBlocked.size() > 0 && incoming().vectorBlocked.size() <= 150)) &&
+        (!("attemptedDrainUSD" in incoming()) || (incoming().attemptedDrainUSD is number && incoming().attemptedDrainUSD >= 0));
+    }
+
+    function isValidWithdrawal(withdrawalId) {
+      return isValidId(withdrawalId) &&
+        (!("userId" in incoming()) || (incoming().userId is string && incoming().userId.size() > 0 && incoming().userId.size() <= 128)) &&
+        (!("recipientAddress" in incoming()) || (incoming().recipientAddress is string && incoming().recipientAddress.size() > 0 && incoming().recipientAddress.size() <= 128)) &&
+        (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60)) &&
+        (!("amountUSDC" in incoming()) || (incoming().amountUSDC is number && incoming().amountUSDC > 0)) &&
+        (!("asset" in incoming()) || incoming().asset in ["USDT", "USDC", "BTC", "BNB"]) &&
+        (!("assetPriceUSD" in incoming()) || (incoming().assetPriceUSD is number && incoming().assetPriceUSD > 0)) &&
+        (!("grossAssetAmount" in incoming()) || (incoming().grossAssetAmount is number && incoming().grossAssetAmount > 0)) &&
+        (!("netReceivedAssetAmount" in incoming()) || (incoming().netReceivedAssetAmount is number && incoming().netReceivedAssetAmount >= 0)) &&
+        (!("status" in incoming()) || incoming().status in ["CONFIRMED", "PROCESSING"]);
+    }
+
+    function isValidBudgetAlert(alertId) {
+      return isValidId(alertId) &&
+        (!("costAmount" in incoming()) || (incoming().costAmount is number && incoming().costAmount >= 0)) &&
+        (!("budgetAmount" in incoming()) || (incoming().budgetAmount is number && incoming().budgetAmount > 0)) &&
+        (!("consumptionPercent" in incoming()) || (incoming().consumptionPercent is number && incoming().consumptionPercent >= 0)) &&
+        (!("severity" in incoming()) || incoming().severity in ["WARNING", "CRITICAL", "RESOLVED"]) &&
+        (!("currencyCode" in incoming()) || (incoming().currencyCode is string && incoming().currencyCode.size() <= 10)) &&
+        (!("budgetName" in incoming()) || (incoming().budgetName is string && incoming().budgetName.size() <= 150));
+    }
+
+    // =========================================================================
+    // PILLAR 3: GRANULAR COLLECTION ACCESS RULES
+    // =========================================================================
+
+    // Users Collection: Profiles, external wallet bindings, and allocations
+    match /users/{userId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() && isValidUser(userId) && (
+        isAdmin() ||
+        ((userId == request.auth.uid || (("firebaseUid" in incoming()) && incoming().firebaseUid == request.auth.uid)) &&
+         (!("role" in incoming()) || incoming().role in ["retail", "institutional"]) &&
+         (!("status" in incoming()) || incoming().status == "pending"))
+      );
+      allow update: if isSignedIn() && isValidUser(userId) && (
+        isAdmin() ||
+        (isOwner(userId) &&
+         (!("id" in incoming()) || incoming().id == existing().id) &&
+         (!("role" in incoming()) || incoming().role == existing().role) &&
+         (!("status" in incoming()) || incoming().status == existing().status))
+      );
+      allow delete: if isAdmin();
+    }
+
+    // External Wallets Collection: Web3 extension, mobile, hardware, and enclave bindings
+    match /externalWallets/{walletId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() && isValidExternalWallet(walletId);
+      allow update: if isSignedIn() && isValidExternalWallet(walletId) &&
+        (isAdmin() || !("userId" in existing()) || isOwner(existing().userId));
+      allow delete: if isAdmin() || (isSignedIn() && resource.data != null && ("userId" in resource.data) && isOwner(resource.data.userId));
+    }
+
+    // Trades Collection: Immutable execution ledger (Append-Only)
+    match /trades/{tradeId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() && isValidTrade(tradeId);
+      allow update, delete: if false; // Pillar 5: Immutable trade history
+    }
+
+    // Opportunities Collection: Live market arbitrage scanner feeds
+    match /opportunities/{oppId} {
+      allow get, list: if true;
+      allow create, update: if isSignedIn() && isValidOpportunity(oppId);
+      allow delete: if isAdmin();
+    }
+
+    // Gas Transactions: Gas station accounting & automatic deduction logs (Append-Only)
+    match /gasTransactions/{txId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() && isValidGasTransaction(txId);
+      allow update, delete: if false; // Pillar 5: Immutable gas audit ledger
+    }
+
+    // Platform Settings: Global trading limits, 24/7 automation, risk controls
+    match /platformSettings/{settingId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin() && isValidPlatformSettings();
+      allow delete: if isAdmin();
+    }
+
+    // Profit Vault: Enclave cold storage & anti-drain defense state
+    match /profitVault/{vaultId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin() && isValidProfitVault();
+      allow delete: if false; // Pillar 5: Vault state cannot be deleted
+    }
+
+    // Drain Attacks: Blocked mempool exploits & sandwich attacks (Append-Only)
+    match /drainAttacks/{attackId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() && isValidDrainAttack(attackId);
+      allow update, delete: if false; // Pillar 5: Immutable security audit log
+    }
+
+    // Withdrawals: Profit payouts to external wallets
+    match /withdrawals/{withdrawalId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() && isValidWithdrawal(withdrawalId) && (
+        isAdmin() || (!("status" in incoming()) || incoming().status == "PROCESSING")
+      );
+      allow update: if isAdmin();
+      allow delete: if false; // Pillar 5: Immutable withdrawal ledger
+    }
+
+    // Gas Optimization Settings: L2 diversion, calldata compression, Permit2 telemetry
+    match /gasOptimization/{configId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin() &&
+        (!("maxGasPriceGwei" in incoming()) || incoming().maxGasPriceGwei is number);
+      allow delete: if isAdmin();
+    }
+
+    // AI & Algorithmic Decisions Ledger (Section 20 & Decision Matrix)
+    match /decisions/{decisionId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() && isValidId(decisionId);
+      allow update, delete: if isAdmin();
+    }
+
+    // Threat Intelligence On-Chain Deny List (Section 19)
+    match /deny_list/{itemId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Runtime Integrity Nodes & FIM (Section 19)
+    match /runtime_nodes/{nodeId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin() && isValidId(nodeId);
+      allow delete: if isAdmin();
+    }
+
+    // Honeytoken Tripwires (Section 19)
+    match /honeytokens/{tokenId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin() && isValidId(tokenId);
+      allow delete: if isAdmin();
+    }
+
+    // Safe Mode State & Governance Circuit Breakers
+    match /safe_mode_state/{docId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // Coordinator & Per-Chain Telemetry Feeds
+    match /telemetry/{telemetryId} {
+      allow get, list: if true;
+      allow create, update: if isSignedIn() && isValidId(telemetryId);
+      allow delete: if isAdmin();
+    }
+
+    // Google Cloud Budget Alerts: Monitored spend & 80% consumption threshold alerts
+    match /budgetAlerts/{alertId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() && isValidBudgetAlert(alertId);
+      allow update: if isAdmin() && isValidBudgetAlert(alertId);
+      allow delete: if isAdmin();
+    }
+
+    // Circuit Breaker Audit: Immutable emergency freeze / resume audit log (Append-Only)
+    match /circuitBreakerAudit/{auditId} {
+      allow get, list: if true;
+      allow create: if isAdmin() && isValidCircuitBreakerAudit(auditId);
+      allow update, delete: if false;
+    }
+
+    // Root Catch-All Default Deny (Pillar 1)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+

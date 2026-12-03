@@ -1,0 +1,21 @@
+# Google Cloud Run / Cloud Build source upload exclusions
+.git/
+.gitignore
+node_modules/
+dist/
+build/
+coverage/
+.runtime/
+data/
+.firebase/
+.env
+.env.*
+!.env.example
+credentials.json
+src/data/credentials.json
+.cloud_trader_state.json
+firebase-debug*.log
+npm-debug.log*
+yarn-debug.log*
+*.log
+.DS_Store

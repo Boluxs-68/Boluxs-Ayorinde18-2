@@ -1,0 +1,116 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: quantum-flashloan-platform
+  labels:
+    cloud.googleapis.com/location: europe-west2
+    app: quantum-flashloan-platform
+spec:
+  template:
+    metadata:
+      annotations:
+        # Keep at least 1 instance running 24/7 so the autonomous multi-chain trading loop never sleeps
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "10"
+        # Disable CPU throttling to allow continuous non-stop background execution between HTTP requests
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/execution-environment: gen2
+        # Support up to 1,000 concurrent WebSocket and SSE connections per container instance
+        run.googleapis.com/container-concurrency: "1000"
+        run.googleapis.com/sessionAffinity: "true"
+    spec:
+      containerConcurrency: 1000
+      timeoutSeconds: 300
+      containers:
+        - image: gcr.io/argon-respect-rq6d2/quantum-flashloan-platform:latest
+          resources:
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          ports:
+            - name: http1
+              containerPort: 3000
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: PORT
+              value: "3000"
+            - name: STATE_DATA_DIR
+              value: "/app/data"
+            - name: EXECUTION_MODE
+              value: "MAINNET_GUARDED"
+            - name: GCP_PROJECT_ID
+              value: "argon-respect-rq6d2"
+            - name: GCP_REGION
+              value: "europe-west2"
+            - name: GCP_DAILY_BUDGET_USD
+              value: "500"
+            - name: GCP_BUDGET_ALERT_THRESHOLD_PCT
+              value: "80"
+            - name: WS_HEARTBEAT_INTERVAL_MS
+              value: "15000"
+            - name: ENABLE_LIVE_UPSTREAM_FEEDS
+              value: "true"
+            - name: MAX_PRIORITY_FEE_GWEI
+              value: "4.5"
+            - name: MIN_BUILDER_QUORUM
+              value: "2"
+            - name: BUNDLE_SIMULATION_STRICT
+              value: "true"
+            - name: MEV_PROTECTION_ENABLED
+              value: "true"
+            - name: CLOUD_VM_REGION
+              value: "europe-west2-london"
+            - name: HARD_INVARIANT_MIN_BORROW_USD
+              value: "30000"
+            - name: HARD_INVARIANT_MIN_NET_PROFIT_BPS
+              value: "150"
+            - name: HOT_GAS_RESERVE_REPLENISH_PCT
+              value: "15"
+            - name: PROTECTED_PROFIT_VAULT_SWEEP_PCT
+              value: "85"
+            - name: MAX_GAS_SPIKE_THRESHOLD_GWEI
+              value: "45"
+            - name: MIN_PROFIT_SPREAD_BPS
+              value: "25"
+            - name: MAX_SLIPPAGE_TOLERANCE_BPS
+              value: "15"
+            - name: QUANTUM_ANNEALING_STEPS
+              value: "256"
+            - name: DAILY_LOSS_LIMIT_USD
+              value: "1000"
+            - name: MAX_CONSECUTIVE_REVERTS
+              value: "3"
+            - name: MAX_ACTIVE_EXCHANGES
+              value: "30"
+            - name: EXCHANGE_POLL_TIMEOUT_MS
+              value: "4500"
+            - name: ZK_SOLVENCY_VERIFICATION_ENABLED
+              value: "true"
+            - name: QUOTE_TTL_MS
+              value: "2500"
+            - name: MAX_ADAPTIVE_SLIPPAGE_BPS
+              value: "15"
+            - name: ALLOWED_CORS_ORIGINS
+              value: ""
+            # Optional Secret Manager bindings for production secrets:
+            # - name: ADMIN_ACCESS_SECRET
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: admin-access-secret
+            #       key: latest
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            periodSeconds: 15
+            timeoutSeconds: 4
+            failureThreshold: 3

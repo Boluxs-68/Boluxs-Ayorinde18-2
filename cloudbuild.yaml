@@ -1,0 +1,67 @@
+# ==============================================================================
+# Google Cloud Build Pipeline Configuration
+# Automated container build, Artifact Registry push, and zero-downtime Cloud Run deployment
+# ==============================================================================
+
+steps:
+  # Step 1: Build Docker Container Image
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '-t'
+      - 'gcr.io/$PROJECT_ID/quantum-flashloan-platform:$COMMIT_SHA'
+      - '-t'
+      - 'gcr.io/$PROJECT_ID/quantum-flashloan-platform:latest'
+      - '.'
+
+  # Step 2: Push commit-SHA image tag
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'push'
+      - 'gcr.io/$PROJECT_ID/quantum-flashloan-platform:$COMMIT_SHA'
+
+  # Step 3: Push latest image tag
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'push'
+      - 'gcr.io/$PROJECT_ID/quantum-flashloan-platform:latest'
+
+  # Step 4: Deploy service to Google Cloud Run
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'deploy'
+      - 'quantum-flashloan-platform'
+      - '--image'
+      - 'gcr.io/$PROJECT_ID/quantum-flashloan-platform:$COMMIT_SHA'
+      - '--region'
+      - 'europe-west2'
+      - '--platform'
+      - 'managed'
+      - '--allow-unauthenticated'
+      - '--port'
+      - '3000'
+      - '--memory'
+      - '2Gi'
+      - '--cpu'
+      - '2'
+      - '--min-instances'
+      - '1'
+      - '--max-instances'
+      - '10'
+      - '--concurrency'
+      - '1000'
+      - '--timeout'
+      - '300'
+      - '--session-affinity'
+      - '--no-cpu-throttling'
+      - '--set-env-vars'
+      - 'NODE_ENV=production,PORT=3000,STATE_DATA_DIR=/app/data,EXECUTION_MODE=MAINNET_GUARDED,GCP_PROJECT_ID=$PROJECT_ID,GCP_REGION=europe-west2,CLOUD_VM_REGION=europe-west2-london,GCP_DAILY_BUDGET_USD=500,GCP_BUDGET_ALERT_THRESHOLD_PCT=80,WS_HEARTBEAT_INTERVAL_MS=15000,ENABLE_LIVE_UPSTREAM_FEEDS=true,MAX_PRIORITY_FEE_GWEI=4.5,MIN_BUILDER_QUORUM=2,BUNDLE_SIMULATION_STRICT=true,MEV_PROTECTION_ENABLED=true,HARD_INVARIANT_MIN_BORROW_USD=30000,HARD_INVARIANT_MIN_NET_PROFIT_BPS=150,HOT_GAS_RESERVE_REPLENISH_PCT=15,PROTECTED_PROFIT_VAULT_SWEEP_PCT=85,MAX_GAS_SPIKE_THRESHOLD_GWEI=45,MIN_PROFIT_SPREAD_BPS=25,MAX_SLIPPAGE_TOLERANCE_BPS=15,QUANTUM_ANNEALING_STEPS=256,DAILY_LOSS_LIMIT_USD=1000,MAX_CONSECUTIVE_REVERTS=3,MAX_ACTIVE_EXCHANGES=30,EXCHANGE_POLL_TIMEOUT_MS=4500,ZK_SOLVENCY_VERIFICATION_ENABLED=true,QUOTE_TTL_MS=2500,MAX_ADAPTIVE_SLIPPAGE_BPS=15'
+
+images:
+  - 'gcr.io/$PROJECT_ID/quantum-flashloan-platform:$COMMIT_SHA'
+  - 'gcr.io/$PROJECT_ID/quantum-flashloan-platform:latest'
+
+options:
+  logging: CLOUD_LOGGING_ONLY

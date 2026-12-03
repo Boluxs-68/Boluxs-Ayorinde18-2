@@ -1,0 +1,49 @@
+# ==============================================================================
+# Google App Engine Configuration (Node.js 22 Runtime)
+# Ayorinde18 Flash Loan Trading Platform
+# ==============================================================================
+runtime: nodejs22
+instance_class: F4_1G
+entrypoint: node server.ts
+
+env_variables:
+  NODE_ENV: "production"
+  PORT: "8080"
+  STATE_DATA_DIR: "/app/data"
+  EXECUTION_MODE: "MAINNET_GUARDED"
+  GCP_PROJECT_ID: "argon-respect-rq6d2"
+  GCP_REGION: "europe-west2"
+  GCP_DAILY_BUDGET_USD: "500"
+  GCP_BUDGET_ALERT_THRESHOLD_PCT: "80"
+  WS_HEARTBEAT_INTERVAL_MS: "15000"
+  ENABLE_LIVE_UPSTREAM_FEEDS: "true"
+  MAX_PRIORITY_FEE_GWEI: "4.5"
+  MIN_BUILDER_QUORUM: "2"
+  BUNDLE_SIMULATION_STRICT: "true"
+  MEV_PROTECTION_ENABLED: "true"
+  CLOUD_VM_REGION: "europe-west2-london"
+  HARD_INVARIANT_MIN_BORROW_USD: "30000"
+  HARD_INVARIANT_MIN_NET_PROFIT_BPS: "150"
+  HOT_GAS_RESERVE_REPLENISH_PCT: "15"
+  PROTECTED_PROFIT_VAULT_SWEEP_PCT: "85"
+  MAX_GAS_SPIKE_THRESHOLD_GWEI: "45"
+  MIN_PROFIT_SPREAD_BPS: "25"
+  MAX_SLIPPAGE_TOLERANCE_BPS: "15"
+  QUANTUM_ANNEALING_STEPS: "256"
+  DAILY_LOSS_LIMIT_USD: "1000"
+  MAX_CONSECUTIVE_REVERTS: "3"
+  MAX_ACTIVE_EXCHANGES: "30"
+  EXCHANGE_POLL_TIMEOUT_MS: "4500"
+  ZK_SOLVENCY_VERIFICATION_ENABLED: "true"
+  QUOTE_TTL_MS: "2500"
+  MAX_ADAPTIVE_SLIPPAGE_BPS: "15"
+
+automatic_scaling:
+  min_instances: 1
+  max_instances: 10
+  target_cpu_utilization: 0.65
+
+handlers:
+  - url: /.*
+    script: auto
+    secure: always

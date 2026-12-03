@@ -1,0 +1,41 @@
+services:
+  quantum-arbitrage-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: quantum_flashloan_platform
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - STATE_DATA_DIR=/app/data
+      - EXECUTION_MODE=MAINNET_GUARDED
+      - GCP_PROJECT_ID=argon-respect-rq6d2
+      - GCP_REGION=europe-west2
+      - HARD_INVARIANT_MIN_BORROW_USD=30000
+      - HARD_INVARIANT_MIN_NET_PROFIT_BPS=150
+      - HOT_GAS_RESERVE_REPLENISH_PCT=15
+      - PROTECTED_PROFIT_VAULT_SWEEP_PCT=85
+      - MAX_GAS_SPIKE_THRESHOLD_GWEI=45
+      - DAILY_LOSS_LIMIT_USD=1000
+      - MAX_CONSECUTIVE_REVERTS=3
+      - MAX_ACTIVE_EXCHANGES=30
+      - EXCHANGE_POLL_TIMEOUT_MS=4500
+      - ZK_SOLVENCY_VERIFICATION_ENABLED=true
+      - QUOTE_TTL_MS=2500
+      - MAX_ADAPTIVE_SLIPPAGE_BPS=15
+      - ADMIN_ACCESS_SECRET=${ADMIN_ACCESS_SECRET:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - quantum_trader_data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  quantum_trader_data:
