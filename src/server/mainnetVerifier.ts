@@ -1,6 +1,7 @@
 import { ethers } from "ethers";
 import fs from "fs";
 import path from "path";
+import WsWebSocket from "ws";
 import { Blockchain, BootChecklistState, MainnetPreflightCheck } from "../types";
 
 export interface ChainVerificationSpec {
@@ -11,6 +12,7 @@ export interface ChainVerificationSpec {
   rpcEnvVar: string;
   wssEnvVar: string;
   defaultPublicRpc: string;
+  defaultPublicWss: string;
   protocolPoolName: string;
   protocolPoolAddress: string;
   explorerBaseUrl: string;
@@ -28,6 +30,7 @@ export const CHAIN_VERIFICATION_SPECS: ChainVerificationSpec[] = [
     rpcEnvVar: "MAINNET_RPC_ETHEREUM",
     wssEnvVar: "MAINNET_WSS_ETHEREUM",
     defaultPublicRpc: "https://ethereum-rpc.publicnode.com",
+    defaultPublicWss: "wss://ethereum-rpc.publicnode.com",
     protocolPoolName: "Aave v3 Pool",
     protocolPoolAddress: "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2",
     explorerBaseUrl: "https://etherscan.io",
@@ -42,7 +45,8 @@ export const CHAIN_VERIFICATION_SPECS: ChainVerificationSpec[] = [
     routerEnvVar: "FLASH_LOAN_ROUTER_ARBITRUM",
     rpcEnvVar: "MAINNET_RPC_ARBITRUM",
     wssEnvVar: "MAINNET_WSS_ARBITRUM",
-    defaultPublicRpc: "https://arb1.arbitrum.io/rpc",
+    defaultPublicRpc: "https://arbitrum-one-rpc.publicnode.com",
+    defaultPublicWss: "wss://arbitrum-one-rpc.publicnode.com",
     protocolPoolName: "Aave v3 Arbitrum",
     protocolPoolAddress: "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
     explorerBaseUrl: "https://arbiscan.io",
@@ -57,7 +61,8 @@ export const CHAIN_VERIFICATION_SPECS: ChainVerificationSpec[] = [
     routerEnvVar: "FLASH_LOAN_ROUTER_OPTIMISM",
     rpcEnvVar: "MAINNET_RPC_OPTIMISM",
     wssEnvVar: "MAINNET_WSS_OPTIMISM",
-    defaultPublicRpc: "https://mainnet.optimism.io",
+    defaultPublicRpc: "https://optimism-rpc.publicnode.com",
+    defaultPublicWss: "wss://optimism-rpc.publicnode.com",
     protocolPoolName: "Aave v3 Optimism",
     protocolPoolAddress: "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
     explorerBaseUrl: "https://optimistic.etherscan.io",
@@ -73,8 +78,9 @@ export const CHAIN_VERIFICATION_SPECS: ChainVerificationSpec[] = [
     rpcEnvVar: "MAINNET_RPC_POLYGON",
     wssEnvVar: "MAINNET_WSS_POLYGON",
     defaultPublicRpc: "https://polygon-bor-rpc.publicnode.com",
+    defaultPublicWss: "wss://polygon-bor-rpc.publicnode.com",
     protocolPoolName: "Balancer v2 Vault",
-    protocolPoolAddress: "0xBA12222222228d8Ba5359772404624cf9cc2de4",
+    protocolPoolAddress: "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
     explorerBaseUrl: "https://polygonscan.com",
     baseGasUsdEstimate: 0.45,
     activePairsCount: 16,
@@ -87,7 +93,8 @@ export const CHAIN_VERIFICATION_SPECS: ChainVerificationSpec[] = [
     routerEnvVar: "FLASH_LOAN_ROUTER_BASE",
     rpcEnvVar: "MAINNET_RPC_BASE",
     wssEnvVar: "MAINNET_WSS_BASE",
-    defaultPublicRpc: "https://mainnet.base.org",
+    defaultPublicRpc: "https://base-rpc.publicnode.com",
+    defaultPublicWss: "wss://base-rpc.publicnode.com",
     protocolPoolName: "Aave v3 Base",
     protocolPoolAddress: "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5",
     explorerBaseUrl: "https://basescan.org",
@@ -102,7 +109,8 @@ export const CHAIN_VERIFICATION_SPECS: ChainVerificationSpec[] = [
     routerEnvVar: "FLASH_LOAN_ROUTER_AVALANCHE",
     rpcEnvVar: "MAINNET_RPC_AVALANCHE",
     wssEnvVar: "MAINNET_WSS_AVALANCHE",
-    defaultPublicRpc: "https://api.avax.network/ext/bc/C/rpc",
+    defaultPublicRpc: "https://avalanche-c-chain-rpc.publicnode.com",
+    defaultPublicWss: "wss://avalanche-c-chain-rpc.publicnode.com",
     protocolPoolName: "Aave v3 Avalanche",
     protocolPoolAddress: "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
     explorerBaseUrl: "https://snowtrace.io",
@@ -118,6 +126,7 @@ export const CHAIN_VERIFICATION_SPECS: ChainVerificationSpec[] = [
     rpcEnvVar: "MAINNET_RPC_SOLANA",
     wssEnvVar: "MAINNET_WSS_SOLANA",
     defaultPublicRpc: "https://api.mainnet-beta.solana.com",
+    defaultPublicWss: "wss://api.mainnet-beta.solana.com",
     protocolPoolName: "Raydium CPMM Program",
     protocolPoolAddress: "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
     explorerBaseUrl: "https://solscan.io",
@@ -132,7 +141,8 @@ export const CHAIN_VERIFICATION_SPECS: ChainVerificationSpec[] = [
     routerEnvVar: "FLASH_LOAN_ROUTER_BNB",
     rpcEnvVar: "MAINNET_RPC_BNB",
     wssEnvVar: "MAINNET_WSS_BNB",
-    defaultPublicRpc: "https://bsc-dataseed.binance.org",
+    defaultPublicRpc: "https://bsc-rpc.publicnode.com",
+    defaultPublicWss: "wss://bsc-rpc.publicnode.com",
     protocolPoolName: "PancakeSwap v3 Router",
     protocolPoolAddress: "0x13f4EA83D0bd40E75C8222255bc855a974568Dd4",
     explorerBaseUrl: "https://bscscan.com",
@@ -148,6 +158,7 @@ export const CHAIN_VERIFICATION_SPECS: ChainVerificationSpec[] = [
     rpcEnvVar: "MAINNET_RPC_ZKSYNC",
     wssEnvVar: "MAINNET_WSS_ZKSYNC",
     defaultPublicRpc: "https://mainnet.era.zksync.io",
+    defaultPublicWss: "wss://mainnet.era.zksync.io/ws",
     protocolPoolName: "SyncSwap Master Vault",
     protocolPoolAddress: "0x621425a1Ef6abE91058E9712575dcc4258F8d091",
     explorerBaseUrl: "https://explorer.zksync.io",
@@ -162,7 +173,8 @@ export const CHAIN_VERIFICATION_SPECS: ChainVerificationSpec[] = [
     routerEnvVar: "FLASH_LOAN_ROUTER_LINEA",
     rpcEnvVar: "MAINNET_RPC_LINEA",
     wssEnvVar: "MAINNET_WSS_LINEA",
-    defaultPublicRpc: "https://rpc.linea.build",
+    defaultPublicRpc: "https://linea-rpc.publicnode.com",
+    defaultPublicWss: "wss://linea-rpc.publicnode.com",
     protocolPoolName: "Aave v3 / ZeroLend Linea",
     protocolPoolAddress: "0x2f9bB73a8e98793e26Cb2F6C4ad037BDf1C6B269",
     explorerBaseUrl: "https://lineascan.build",
@@ -178,6 +190,10 @@ export interface LiveChainProbeResult {
   rpcEndpointMasked: string;
   rpcProviderTier: "DEDICATED" | "PUBLIC_FALLBACK";
   rpcReachable: boolean;
+  wssEndpointMasked: string;
+  wssReachable: boolean;
+  wssLatencyMs: number;
+  wssError?: string;
   chainIdMatched: boolean;
   rpcLatencyMs: number;
   blockHeight: number;
@@ -198,6 +214,7 @@ export interface LiveChainProbeResult {
 }
 
 const PUBLIC_DEFAULT_URLS = new Set(CHAIN_VERIFICATION_SPECS.map((s) => s.defaultPublicRpc));
+const PUBLIC_DEFAULT_WSS_URLS = new Set(CHAIN_VERIFICATION_SPECS.map((s) => s.defaultPublicWss));
 
 function isValidHttpsRpcUrl(url: string): boolean {
   try {
@@ -265,11 +282,133 @@ function resolveChainRpcUrl(spec: ChainVerificationSpec): {
   return { url: spec.defaultPublicRpc, tier: "PUBLIC_FALLBACK" };
 }
 
+function isValidWssUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "wss:";
+  } catch {
+    return false;
+  }
+}
+
+export function resolveChainWssUrl(spec: ChainVerificationSpec): string {
+  const envWss = (process.env[spec.wssEnvVar] || "").trim();
+  if (envWss && isValidWssUrl(envWss) && !PUBLIC_DEFAULT_WSS_URLS.has(envWss)) {
+    return envWss;
+  }
+
+  const alchemyKey = (process.env.ALCHEMY_API_KEY || "").trim();
+  if (alchemyKey) {
+    const alchemySubdomain: Record<string, string> = {
+      Ethereum: "eth-mainnet",
+      "Arbitrum One": "arb-mainnet",
+      Optimism: "opt-mainnet",
+      "Polygon PoS": "polygon-mainnet",
+      Base: "base-mainnet",
+      "Avalanche C-Chain": "avax-mainnet",
+      "BNB Smart Chain": "bnb-mainnet",
+      "zkSync Era": "zksync-mainnet",
+      Linea: "linea-mainnet",
+    };
+    const sub = alchemySubdomain[spec.chain];
+    if (sub) {
+      return `wss://${sub}.g.alchemy.com/v2/${alchemyKey}`;
+    }
+  }
+
+  const heliusKey = (process.env.HELIUS_API_KEY || "").trim();
+  if (spec.chain === "Solana" && heliusKey) {
+    return `wss://mainnet.helius-rpc.com/?api-key=${heliusKey}`;
+  }
+
+  if (envWss && isValidWssUrl(envWss)) {
+    return envWss;
+  }
+  return spec.defaultPublicWss;
+}
+
+export async function probeWssLive(
+  wssUrl: string,
+  isEvm: boolean,
+  timeoutMs: number = 6500
+): Promise<{ reachable: boolean; latencyMs: number; error?: string }> {
+  const started = Date.now();
+  return new Promise((resolve) => {
+    let settled = false;
+    let ws: WsWebSocket | null = null;
+    const finish = (reachable: boolean, error?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws?.removeAllListeners();
+        if (ws && (ws.readyState === WsWebSocket.OPEN || ws.readyState === WsWebSocket.CONNECTING)) {
+          ws.terminate();
+        }
+      } catch {
+        // ignore cleanup errors
+      }
+      resolve({
+        reachable,
+        latencyMs: Math.max(1, Date.now() - started),
+        error,
+      });
+    };
+
+    const timer = setTimeout(() => finish(false, "WSS handshake timeout"), timeoutMs);
+
+    try {
+      ws = new WsWebSocket(wssUrl, { handshakeTimeout: Math.min(timeoutMs, 6000) });
+      ws.once("open", () => {
+        try {
+          ws?.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: isEvm ? "eth_blockNumber" : "slotSubscribe",
+              params: [],
+            })
+          );
+        } catch (err: any) {
+          finish(false, err?.message || "WSS send failed");
+        }
+      });
+
+      ws.once("message", (raw) => {
+        try {
+          const parsed: any = JSON.parse(raw.toString());
+          if (parsed?.error) {
+            finish(false, parsed.error.message || "WSS JSON-RPC error");
+            return;
+          }
+          if (parsed?.result !== undefined) {
+            finish(true);
+            return;
+          }
+          finish(false, "Unexpected WSS payload");
+        } catch {
+          finish(false, "Invalid WSS JSON frame");
+        }
+      });
+
+      ws.once("error", (err: any) => {
+        finish(false, err?.message || "WSS socket error");
+      });
+
+      ws.once("close", (code) => {
+        finish(false, `WSS closed (${code})`);
+      });
+    } catch (err: any) {
+      finish(false, err?.message || "WSS init failed");
+    }
+  });
+}
+
 async function jsonRpcPost(
   rpcUrl: string,
   method: string,
   params: unknown[],
-  timeoutMs: number = 6000
+  timeoutMs: number = 8000
 ): Promise<{ result?: any; error?: any; latencyMs: number }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -305,6 +444,7 @@ let cachedProbesAtMs = 0;
 
 export async function probeChainLive(spec: ChainVerificationSpec): Promise<LiveChainProbeResult> {
   const { url: rpcUrl, tier } = resolveChainRpcUrl(spec);
+  const wssUrl = resolveChainWssUrl(spec);
   const customRouterRaw = (process.env[spec.routerEnvVar] || "").trim();
   const isEvm = spec.chain !== "Solana";
   const customRouterConfigured = isEvm
@@ -313,7 +453,10 @@ export async function probeChainLive(spec: ChainVerificationSpec): Promise<LiveC
   const verifiedTimestamp = new Date().toISOString();
 
   if (!isEvm) {
-    const slotResp = await jsonRpcPost(rpcUrl, "getSlot", [{ commitment: "confirmed" }]);
+    const [slotResp, wssResp] = await Promise.all([
+      jsonRpcPost(rpcUrl, "getSlot", [{ commitment: "confirmed" }]),
+      probeWssLive(wssUrl, false),
+    ]);
     const poolInfoResp: { result?: any; error?: any; latencyMs: number } = slotResp.error
       ? { error: slotResp.error, latencyMs: slotResp.latencyMs }
       : await jsonRpcPost(rpcUrl, "getAccountInfo", [spec.protocolPoolAddress, { encoding: "base64" }]);
@@ -333,6 +476,10 @@ export async function probeChainLive(spec: ChainVerificationSpec): Promise<LiveC
       rpcEndpointMasked: maskRpcUrl(rpcUrl),
       rpcProviderTier: tier,
       rpcReachable,
+      wssEndpointMasked: maskRpcUrl(wssUrl),
+      wssReachable: wssResp.reachable,
+      wssLatencyMs: wssResp.latencyMs,
+      wssError: wssResp.error,
       chainIdMatched: rpcReachable,
       rpcLatencyMs: slotResp.latencyMs,
       blockHeight,
@@ -353,8 +500,8 @@ export async function probeChainLive(spec: ChainVerificationSpec): Promise<LiveC
     };
   }
 
-  // Parallel EVM JSON-RPC probes
-  const [chainIdResp, blockResp, gasResp, poolCodeResp, customCodeResp] = await Promise.all([
+  // Parallel EVM JSON-RPC + live WSS probes
+  const [chainIdResp, blockResp, gasResp, poolCodeResp, customCodeResp, wssResp] = await Promise.all([
     jsonRpcPost(rpcUrl, "eth_chainId", []),
     jsonRpcPost(rpcUrl, "eth_blockNumber", []),
     jsonRpcPost(rpcUrl, "eth_gasPrice", []),
@@ -362,6 +509,7 @@ export async function probeChainLive(spec: ChainVerificationSpec): Promise<LiveC
     customRouterConfigured
       ? jsonRpcPost(rpcUrl, "eth_getCode", [customRouterRaw, "latest"])
       : Promise.resolve(null),
+    probeWssLive(wssUrl, true),
   ]);
 
   const rpcReachable = !blockResp.error && typeof blockResp.result === "string" && blockResp.result.startsWith("0x");
@@ -392,6 +540,10 @@ export async function probeChainLive(spec: ChainVerificationSpec): Promise<LiveC
     rpcEndpointMasked: maskRpcUrl(rpcUrl),
     rpcProviderTier: tier,
     rpcReachable,
+    wssEndpointMasked: maskRpcUrl(wssUrl),
+    wssReachable: wssResp.reachable,
+    wssLatencyMs: wssResp.latencyMs,
+    wssError: wssResp.error,
     chainIdMatched,
     rpcLatencyMs: latencyMs,
     blockHeight,
@@ -417,7 +569,14 @@ export async function probeAllChainsLive(forceRefresh: boolean = false): Promise
   if (!forceRefresh && cachedChainProbes.length === CHAIN_VERIFICATION_SPECS.length && now - cachedProbesAtMs < 30_000) {
     return cachedChainProbes;
   }
-  const results = await Promise.all(CHAIN_VERIFICATION_SPECS.map((spec) => probeChainLive(spec)));
+  // Probe in bounded batches of 3 chains to avoid TLS socket burst contention
+  const results: LiveChainProbeResult[] = [];
+  const batchSize = 3;
+  for (let i = 0; i < CHAIN_VERIFICATION_SPECS.length; i += batchSize) {
+    const batch = CHAIN_VERIFICATION_SPECS.slice(i, i + batchSize);
+    const batchResults = await Promise.all(batch.map((spec) => probeChainLive(spec)));
+    results.push(...batchResults);
+  }
   cachedChainProbes = results;
   cachedProbesAtMs = Date.now();
   return results;
@@ -445,6 +604,7 @@ export interface FullMainnetAuditResult {
   blockers: string[];
   actionableNextSteps: string[];
   chainsOnlineCount: number;
+  wssOnlineCount: number;
   averageLatencyMs: number;
   dedicatedRpcChainsCount: number;
   protocolBytecodeVerifiedCount: number;
@@ -464,6 +624,7 @@ export async function evaluateMainnetReadiness(
 ): Promise<FullMainnetAuditResult> {
   const chains = await probeAllChainsLive(forceRefreshProbes);
   const onlineChains = chains.filter((c) => c.rpcReachable && c.chainIdMatched);
+  const wssOnlineCount = chains.filter((c) => c.wssReachable).length;
   const dedicatedRpcChainsCount = chains.filter((c) => c.rpcProviderTier === "DEDICATED").length;
   const protocolBytecodeVerifiedCount = chains.filter((c) => c.protocolBytecodeVerified).length;
   const customRoutersVerifiedCount = chains.filter((c) => c.customRouterBytecodeVerified).length;
@@ -586,12 +747,12 @@ export async function evaluateMainnetReadiness(
     {
       id: "chk-rpc",
       category: "RPC_NODES",
-      title: "Multi-Chain Live JSON-RPC Probes",
-      description: `Live eth_blockNumber & eth_chainId verified on ${onlineChains.length}/10 chains (${dedicatedRpcChainsCount} dedicated, ${onlineChains.length - dedicatedRpcChainsCount} public fallback).`,
+      title: "Multi-Chain Live JSON-RPC & WSS Probes",
+      description: `Live eth_blockNumber & eth_chainId verified on ${onlineChains.length}/10 HTTP RPCs and ${wssOnlineCount}/10 WSS sockets (${dedicatedRpcChainsCount} dedicated).`,
       status: rpcStatus,
       details:
         onlineChains.length > 0
-          ? `Avg measured RPC latency: ${averageLatencyMs}ms. Sample block #${onlineChains[0]?.chain}: ${onlineChains[0]?.blockHeight?.toLocaleString()}.`
+          ? `Avg measured RPC latency: ${averageLatencyMs}ms. WSS live: ${wssOnlineCount}/10. Sample block #${onlineChains[0]?.chain}: ${onlineChains[0]?.blockHeight?.toLocaleString()}.`
           : "No live RPC responses received.",
       latencyMs: averageLatencyMs,
       remediation: dedicatedRpcChainsCount < 10 ? "Configure Alchemy/Infura/QuickNode/Helius endpoints in .env." : undefined,
@@ -752,9 +913,9 @@ export async function evaluateMainnetReadiness(
     },
     {
       id: "boot-08",
-      title: "10-Chain JSON-RPC Health",
-      status: onlineChains.length >= 9 ? "PASSED" : onlineChains.length >= 6 ? "WARNING" : "FAILED",
-      description: `${onlineChains.length}/10 live chains responded with matching chainId & blockHeight.`,
+      title: "10-Chain JSON-RPC & WSS Socket Health",
+      status: onlineChains.length >= 9 && wssOnlineCount >= 8 ? "PASSED" : onlineChains.length >= 6 ? "WARNING" : "FAILED",
+      description: `${onlineChains.length}/10 JSON-RPCs and ${wssOnlineCount}/10 WebSocket (wss://) feeds responded cleanly.`,
       details: `Average measured RPC latency: ${averageLatencyMs}ms`,
     },
     {
@@ -849,6 +1010,7 @@ export async function evaluateMainnetReadiness(
     blockers,
     actionableNextSteps,
     chainsOnlineCount: onlineChains.length,
+    wssOnlineCount,
     averageLatencyMs,
     dedicatedRpcChainsCount,
     protocolBytecodeVerifiedCount,

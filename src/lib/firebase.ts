@@ -30,6 +30,7 @@ import {
   getDocFromServer,
   onSnapshot,
   query,
+  where,
   orderBy,
   limit,
   updateDoc,
@@ -356,6 +357,35 @@ export function handleFirestoreError(
 // Collection References
 export const USERS_COLLECTION = "users";
 export const ADMIN_FIREBASE_UID = "4q0vRfk3c7OKBsfxl7rOGmDRkgW2";
+
+function secureRandomHex(bytesLength: number): string {
+  const bytes = new Uint8Array(bytesLength);
+  if (typeof globalThis !== "undefined" && globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytesLength; i++) {
+      bytes[i] = (Date.now() + i * 37) & 0xff;
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function isFirebaseUserSignedIn(): boolean {
+  return Boolean(auth.currentUser?.uid);
+}
+
+function isFirebaseAdminSession(): boolean {
+  const current = auth.currentUser;
+  if (!current) return false;
+  return (
+    current.uid === ADMIN_FIREBASE_UID ||
+    (Boolean(current.emailVerified) && (current.email || "").toLowerCase() === "ayorinde18@gmail.com")
+  );
+}
+
+function getAuthenticatedUid(): string | undefined {
+  return auth.currentUser?.uid || undefined;
+}
 export const EXTERNAL_WALLETS_COLLECTION = "externalWallets";
 export const TRADES_COLLECTION = "trades";
 export const OPPORTUNITIES_COLLECTION = "opportunities";
@@ -733,7 +763,7 @@ const externalWalletSubscribers: Array<(wallets: (ExternalWalletInfo & { id?: st
  */
 export async function seedInitialFirestoreData(): Promise<void> {
   await connectionCheckPromise.catch(() => {});
-  if (isFirestoreQuotaExceeded()) {
+  if (isFirestoreQuotaExceeded() || !isFirebaseAdminSession()) {
     return;
   }
   try {
@@ -952,7 +982,7 @@ export async function purgeAllSimulatedDataFromFirestore(): Promise<void> {
   gasSubscribers.forEach((cb) => cb([]));
   vaultSubscribers.forEach((cb) => cb({ ...localProfitVault }));
 
-  if (isFirestoreQuotaExceeded()) return;
+  if (isFirestoreQuotaExceeded() || !isFirebaseAdminSession()) return;
 
   try {
     const vaultDocRef = doc(db, PROFIT_VAULT_COLLECTION, "primary-vault");
@@ -990,16 +1020,18 @@ export async function recordTradeInFirestore(trade: ExecutedTrade): Promise<stri
   } catch {}
   tradeSubscribers.forEach((cb) => cb([...localTrades]));
 
-  if (isFirestoreQuotaExceeded()) {
+  if (isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) {
     return trade.id;
   }
 
   try {
     const tradeRef = doc(db, TRADES_COLLECTION, trade.id);
+    const ownerUid = getAuthenticatedUid();
     await setDoc(
       tradeRef,
       {
         ...trade,
+        ...(ownerUid ? { ownerUid } : {}),
         syncedAt: new Date().toISOString(),
       },
       { merge: true }
@@ -1023,7 +1055,7 @@ export async function recordGasDeductionInFirestore(gasTx: GasTransactionRecord)
   setHasPaidFirstGas(true);
   const docId =
     gasTx.id ||
-    (gasTx.tradeId ? `gas-${gasTx.tradeId}` : `gas-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`);
+    (gasTx.tradeId ? `gas-${gasTx.tradeId}` : `gas-${Date.now()}-${secureRandomHex(2)}`);
   const recordWithId = { ...gasTx, id: docId };
 
   // Always update local cache and subscribers
@@ -1033,16 +1065,18 @@ export async function recordGasDeductionInFirestore(gasTx: GasTransactionRecord)
   } catch {}
   gasSubscribers.forEach((cb) => cb([...localGasTransactions]));
 
-  if (isFirestoreQuotaExceeded()) {
+  if (isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) {
     return docId;
   }
 
   try {
     const docRef = doc(db, GAS_TRANSACTIONS_COLLECTION, docId);
+    const ownerUid = getAuthenticatedUid();
     await setDoc(
       docRef,
       {
         ...recordWithId,
+        ...(ownerUid ? { ownerUid } : {}),
         recordedAt: serverTimestamp(),
       },
       { merge: true }
@@ -1092,13 +1126,12 @@ export function subscribeToTrades(callback: (trades: ExecutedTrade[]) => void): 
   connectionCheckPromise
     .catch(() => {})
     .then(() => {
-      if (cancelled || isFirestoreQuotaExceeded()) return;
+      if (cancelled || isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) return;
       try {
-        const q = query(
-          collection(db, TRADES_COLLECTION),
-          orderBy("timestamp", "desc"),
-          limit(50)
-        );
+        const uid = getAuthenticatedUid();
+        const q = isFirebaseAdminSession()
+          ? query(collection(db, TRADES_COLLECTION), orderBy("timestamp", "desc"), limit(50))
+          : query(collection(db, TRADES_COLLECTION), where("ownerUid", "==", uid), limit(50));
 
         firestoreUnsub = onSnapshot(
           q,
@@ -1169,9 +1202,12 @@ export function subscribeToUsers(callback: (users: UserAccount[]) => void): () =
   connectionCheckPromise
     .catch(() => {})
     .then(() => {
-      if (cancelled || isFirestoreQuotaExceeded()) return;
+      if (cancelled || isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) return;
       try {
-        const q = query(collection(db, USERS_COLLECTION), limit(25));
+        const uid = getAuthenticatedUid();
+        const q = isFirebaseAdminSession()
+          ? query(collection(db, USERS_COLLECTION), limit(25))
+          : query(collection(db, USERS_COLLECTION), where("firebaseUid", "==", uid), limit(5));
         firestoreUnsub = onSnapshot(
           q,
           (snapshot) => {
@@ -1260,13 +1296,12 @@ export function subscribeToGasTransactions(
   connectionCheckPromise
     .catch(() => {})
     .then(() => {
-      if (cancelled || isFirestoreQuotaExceeded()) return;
+      if (cancelled || isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) return;
       try {
-        const q = query(
-          collection(db, GAS_TRANSACTIONS_COLLECTION),
-          orderBy("recordedAt", "desc"),
-          limit(50)
-        );
+        const uid = getAuthenticatedUid();
+        const q = isFirebaseAdminSession()
+          ? query(collection(db, GAS_TRANSACTIONS_COLLECTION), orderBy("recordedAt", "desc"), limit(50))
+          : query(collection(db, GAS_TRANSACTIONS_COLLECTION), where("ownerUid", "==", uid), limit(50));
 
         firestoreUnsub = onSnapshot(
           q,
@@ -1331,7 +1366,7 @@ export async function updatePlatformSettingsInFirestore(
   };
   settingsSubscribers.forEach((cb) => cb({ ...localPlatformSettings }));
 
-  if (isFirestoreQuotaExceeded()) return;
+  if (isFirestoreQuotaExceeded() || !isFirebaseAdminSession()) return;
 
   try {
     const docRef = doc(db, SETTINGS_COLLECTION, "global");
@@ -1352,7 +1387,7 @@ export async function updatePlatformSettingsInFirestore(
  * Update a user account in Firestore & Local
  */
 export async function updateUserInFirestore(id: string, updates: Partial<UserAccount>): Promise<void> {
-  if (isFirestoreQuotaExceeded()) return;
+  if (isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) return;
   try {
     const userRef = doc(db, USERS_COLLECTION, id);
     await updateDoc(userRef, {
@@ -1445,7 +1480,7 @@ export function subscribeToUserAccount(
  * Delete a user account from Firestore & Local
  */
 export async function deleteUserInFirestore(id: string): Promise<void> {
-  if (isFirestoreQuotaExceeded()) return;
+  if (isFirestoreQuotaExceeded() || !isFirebaseAdminSession()) return;
   try {
     const userRef = doc(db, USERS_COLLECTION, id);
     await deleteDoc(userRef);
@@ -1481,7 +1516,7 @@ export function subscribeToPlatformSettings(
   connectionCheckPromise
     .catch(() => {})
     .then(() => {
-      if (cancelled || isFirestoreQuotaExceeded()) return;
+      if (cancelled || isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) return;
       try {
         const docRef = doc(db, SETTINGS_COLLECTION, "global");
         firestoreUnsub = onSnapshot(
@@ -1547,7 +1582,7 @@ export async function saveProfitVaultStateToFirestore(
   } catch {}
   vaultSubscribers.forEach((cb) => cb({ ...localProfitVault }));
 
-  if (isFirestoreQuotaExceeded()) {
+  if (isFirestoreQuotaExceeded() || !isFirebaseAdminSession()) {
     return;
   }
 
@@ -1606,7 +1641,7 @@ export function subscribeToProfitVaultState(
   connectionCheckPromise
     .catch(() => {})
     .then(() => {
-      if (cancelled || isFirestoreQuotaExceeded()) return;
+      if (cancelled || isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) return;
       try {
         const docRef = doc(db, PROFIT_VAULT_COLLECTION, "primary-vault");
         firestoreUnsub = onSnapshot(
@@ -1666,7 +1701,7 @@ export function subscribeToProfitVaultState(
  * Record an intercepted online drain attack or predatory mempool exploit in Firestore and local cache
  */
 export async function recordBlockedDrainAttack(event: AntiDrainAttackEvent): Promise<void> {
-  const docId = event.id || `atk-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+  const docId = event.id || `atk-${Date.now()}-${secureRandomHex(2)}`;
   const item = { ...event, id: docId };
 
   localDrainAttacks = [item, ...localDrainAttacks.filter((a) => a.id !== docId).slice(0, 49)];
@@ -1675,17 +1710,19 @@ export async function recordBlockedDrainAttack(event: AntiDrainAttackEvent): Pro
   } catch {}
   attackSubscribers.forEach((cb) => cb([...localDrainAttacks]));
 
-  if (isFirestoreQuotaExceeded()) {
+  if (isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) {
     return;
   }
 
   const path = DRAIN_ATTACKS_COLLECTION;
   try {
     const docRef = doc(db, DRAIN_ATTACKS_COLLECTION, docId);
+    const ownerUid = getAuthenticatedUid();
     await setDoc(
       docRef,
       {
         ...item,
+        ...(ownerUid ? { ownerUid } : {}),
         recordedAt: serverTimestamp(),
       },
       { merge: true }
@@ -1731,13 +1768,12 @@ export function subscribeToBlockedDrainAttacks(
   connectionCheckPromise
     .catch(() => {})
     .then(() => {
-      if (cancelled || isFirestoreQuotaExceeded()) return;
+      if (cancelled || isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) return;
       try {
-        const q = query(
-          collection(db, DRAIN_ATTACKS_COLLECTION),
-          orderBy("recordedAt", "desc"),
-          limit(30)
-        );
+        const uid = getAuthenticatedUid();
+        const q = isFirebaseAdminSession()
+          ? query(collection(db, DRAIN_ATTACKS_COLLECTION), orderBy("recordedAt", "desc"), limit(30))
+          : query(collection(db, DRAIN_ATTACKS_COLLECTION), where("ownerUid", "==", uid), limit(30));
 
         firestoreUnsub = onSnapshot(
           q,
@@ -1790,7 +1826,7 @@ export function subscribeToBlockedDrainAttacks(
  * Record an immutable Circuit Breaker Status Change event in Firestore and local cache
  */
 export async function recordCircuitBreakerAuditEvent(event: CircuitBreakerAuditEvent): Promise<void> {
-  const docId = event.id || `cb-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+  const docId = event.id || `cb-${Date.now()}-${secureRandomHex(2)}`;
   const item: CircuitBreakerAuditEvent = { ...event, id: docId };
 
   localCircuitBreakerEvents = [item, ...localCircuitBreakerEvents.filter((e) => e.id !== docId).slice(0, 49)];
@@ -1799,7 +1835,7 @@ export async function recordCircuitBreakerAuditEvent(event: CircuitBreakerAuditE
   } catch {}
   circuitAuditSubscribers.forEach((cb) => cb([...localCircuitBreakerEvents]));
 
-  if (isFirestoreQuotaExceeded()) {
+  if (isFirestoreQuotaExceeded() || !isFirebaseAdminSession()) {
     return;
   }
 
@@ -1855,7 +1891,7 @@ export function subscribeToCircuitBreakerAuditEvents(
   connectionCheckPromise
     .catch(() => {})
     .then(() => {
-      if (cancelled || isFirestoreQuotaExceeded()) return;
+      if (cancelled || isFirestoreQuotaExceeded() || !isFirebaseAdminSession()) return;
       try {
         const q = query(
           collection(db, CIRCUIT_BREAKER_AUDIT_COLLECTION),
@@ -1914,7 +1950,7 @@ export function subscribeToCircuitBreakerAuditEvents(
  * Record a profit withdrawal to an external wallet in Firestore and local cache
  */
 export async function recordWithdrawalInFirestore(withdrawal: WithdrawalRecord): Promise<string> {
-  const docId = withdrawal.id || `wd-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+  const docId = withdrawal.id || `wd-${Date.now()}-${secureRandomHex(2)}`;
   const rawItem: WithdrawalRecord = {
     ...withdrawal,
     id: docId,
@@ -1930,17 +1966,19 @@ export async function recordWithdrawalInFirestore(withdrawal: WithdrawalRecord):
   } catch {}
   withdrawalSubscribers.forEach((cb) => cb([...localWithdrawals]));
 
-  if (isFirestoreQuotaExceeded()) {
+  if (isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) {
     return docId;
   }
 
   const path = WITHDRAWALS_COLLECTION;
   try {
     const docRef = doc(db, WITHDRAWALS_COLLECTION, docId);
+    const ownerUid = getAuthenticatedUid();
     await setDoc(
       docRef,
       {
         ...item,
+        ...(ownerUid ? { ownerUid } : {}),
         recordedAt: serverTimestamp(),
       },
       { merge: true }
@@ -1987,13 +2025,12 @@ export function subscribeToWithdrawalsInFirestore(
   connectionCheckPromise
     .catch(() => {})
     .then(() => {
-      if (cancelled || isFirestoreQuotaExceeded()) return;
+      if (cancelled || isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) return;
       try {
-        const q = query(
-          collection(db, WITHDRAWALS_COLLECTION),
-          orderBy("recordedAt", "desc"),
-          limit(50)
-        );
+        const uid = getAuthenticatedUid();
+        const q = isFirebaseAdminSession()
+          ? query(collection(db, WITHDRAWALS_COLLECTION), orderBy("recordedAt", "desc"), limit(50))
+          : query(collection(db, WITHDRAWALS_COLLECTION), where("ownerUid", "==", uid), limit(50));
 
         firestoreUnsub = onSnapshot(
           q,
@@ -2048,7 +2085,7 @@ export function subscribeToWithdrawalsInFirestore(
 export async function saveUserAccountInFirestore(user: UserAccount): Promise<void> {
   userSubscribers.forEach((cb) => cb([user]));
 
-  if (isFirestoreQuotaExceeded()) {
+  if (isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) {
     return;
   }
 
@@ -2076,10 +2113,12 @@ export async function saveUserAccountInFirestore(user: UserAccount): Promise<voi
  * Record an external wallet linkage in Firestore and local cache
  */
 export async function recordExternalWalletInFirestore(
-  wallet: ExternalWalletInfo & { id?: string; userId?: string; userEmail?: string }
+  wallet: ExternalWalletInfo & { id?: string; userId?: string; userEmail?: string; ownerUid?: string }
 ): Promise<string> {
   const docId = wallet.id || `ew-${wallet.address.toLowerCase().slice(0, 10)}-${Date.now()}`;
-  const item = { ...wallet, id: docId };
+  // Strip private credentials before any state/database persistence
+  const { mnemonicPhrase: _m, privateKeyPreview: _pk, ...sanitizedWallet } = wallet;
+  const item = { ...sanitizedWallet, id: docId };
 
   localExternalWallets = [
     item,
@@ -2090,17 +2129,19 @@ export async function recordExternalWalletInFirestore(
   } catch {}
   externalWalletSubscribers.forEach((cb) => cb([...localExternalWallets]));
 
-  if (isFirestoreQuotaExceeded()) {
+  if (isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) {
     return docId;
   }
 
   const path = `${EXTERNAL_WALLETS_COLLECTION}/${docId}`;
   try {
     const docRef = doc(db, EXTERNAL_WALLETS_COLLECTION, docId);
+    const ownerUid = wallet.ownerUid || getAuthenticatedUid();
     await setDoc(
       docRef,
       {
         ...item,
+        ...(ownerUid ? { ownerUid } : {}),
         lastSyncTimestamp: new Date().toISOString(),
         updatedAt: serverTimestamp(),
       },
@@ -2140,9 +2181,12 @@ export function subscribeToExternalWalletsInFirestore(
   connectionCheckPromise
     .catch(() => {})
     .then(() => {
-      if (cancelled || isFirestoreQuotaExceeded()) return;
+      if (cancelled || isFirestoreQuotaExceeded() || !isFirebaseUserSignedIn()) return;
       try {
-        const q = query(collection(db, EXTERNAL_WALLETS_COLLECTION), limit(50));
+        const uid = getAuthenticatedUid();
+        const q = isFirebaseAdminSession()
+          ? query(collection(db, EXTERNAL_WALLETS_COLLECTION), limit(50))
+          : query(collection(db, EXTERNAL_WALLETS_COLLECTION), where("ownerUid", "==", uid), limit(50));
         firestoreUnsub = onSnapshot(
           q,
           (snapshot) => {
@@ -2202,6 +2246,17 @@ export interface ReconcileResult {
  * Explicitly reconcile Firestore with the new data arrangement across all collections
  */
 export async function reconcileFirestoreWithNewDataArrangement(): Promise<ReconcileResult> {
+  if (!isFirebaseAdminSession()) {
+    return {
+      success: false,
+      databaseId: firebaseConfig.firestoreDatabaseId || "default",
+      reconciledCollections: [],
+      reconciledEntitiesCount: 0,
+      timestamp: new Date().toISOString(),
+      error: "Administrator Firebase authentication required for direct Firestore schema reconciliation.",
+      details: "Sign in via Google/Firebase with the verified administrator account (ayorinde18@gmail.com) to write directly to Firestore.",
+    };
+  }
   setFirestoreQuotaExceeded(false);
   try {
     await enableNetwork(db);
@@ -2525,8 +2580,8 @@ export async function syncFirebaseUserToApp(
       email,
       role: isAdmin ? "admin" : extra.role || "retail",
       status: isAdmin ? "approved" : "pending",
-      walletAddress: `0x${Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
-      externalWalletAddress: `0x${Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
+      walletAddress: `0x${secureRandomHex(20)}`,
+      externalWalletAddress: `0x${secureRandomHex(20)}`,
       externalWalletProvider: "Enclave Keypair",
       externalWalletBalanceUSDC: extra.allocatedCapital || 0.0,
       allocatedCapital: extra.allocatedCapital || 0,
@@ -2543,8 +2598,8 @@ export async function syncFirebaseUserToApp(
     };
   }
 
-  // 3. Persist to Firestore if online
-  if (!isFirestoreQuotaExceeded()) {
+  // 3. Persist to Firestore if online and verified
+  if (!isFirestoreQuotaExceeded() && isFirebaseUserSignedIn()) {
     try {
       const userRef = doc(db, USERS_COLLECTION, syncedUser.id);
       await setDoc(
@@ -2968,7 +3023,7 @@ export async function recordBudgetAlertInFirestore(alert: GcpBudgetAlert): Promi
 
   localBudgetAlerts = [recordWithId, ...localBudgetAlerts.filter((a) => a.id !== alertId).slice(0, 49)];
 
-  if (!firestoreQuotaExceeded) {
+  if (!firestoreQuotaExceeded && isFirebaseAdminSession()) {
     try {
       const docRef = doc(db, BUDGET_ALERTS_COLLECTION, alertId);
       await setDoc(docRef, {
@@ -3022,7 +3077,7 @@ export function subscribeToBudgetAlertsInFirestore(
     })
     .catch(() => {});
 
-  if (!firestoreQuotaExceeded) {
+  if (!firestoreQuotaExceeded && isFirebaseAdminSession()) {
     try {
       const q = query(
         collection(db, BUDGET_ALERTS_COLLECTION),
@@ -3088,7 +3143,7 @@ export async function acknowledgeBudgetAlertInFirestore(alertId: string): Promis
   const alert = localBudgetAlerts.find((a) => a.id === alertId);
   if (alert) alert.acknowledged = true;
 
-  if (!firestoreQuotaExceeded) {
+  if (!firestoreQuotaExceeded && isFirebaseAdminSession()) {
     try {
       const docRef = doc(db, BUDGET_ALERTS_COLLECTION, alertId);
       await updateDoc(docRef, { acknowledged: true });

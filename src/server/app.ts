@@ -19,6 +19,7 @@ import { zkSnarkVerifier } from "./zkSnarkVerifier.ts";
 import {
   evaluateMainnetReadiness,
   probeAllChainsLive,
+  probeWssLive,
   simulateOnChainCall,
   verifyOnChainTransaction,
   relaySignedPrivateTransaction,
@@ -181,20 +182,35 @@ function isValidWalletAddress(address?: string): boolean {
   return isEvm || isSolana;
 }
 
+function secureRandomHex(byteLength: number): string {
+  return crypto.randomBytes(byteLength).toString("hex");
+}
+
+function secureShuffleStrings(items: readonly string[]): string[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
 // Iframe-safe security headers, strict CORS handling & per-IP sliding-bucket API rate limiter
 const allowedCorsOrigins = (process.env.ALLOWED_CORS_ORIGINS || "")
   .split(",")
   .map((o) => o.trim())
   .filter(Boolean);
 
-function isCorsOriginAllowed(origin: string, req: express.Request): boolean {
+function isOriginAllowedForHeaders(origin: string, headers: http.IncomingHttpHeaders): boolean {
   if (allowedCorsOrigins.length > 0) {
     return allowedCorsOrigins.includes(origin);
   }
   try {
     const parsedOrigin = new URL(origin);
-    const forwardedHost = (req.headers["x-forwarded-host"] as string)?.split(",")[0]?.trim();
-    const requestHost = (forwardedHost || req.get("host") || "").toLowerCase();
+    const forwardedHostRaw = headers["x-forwarded-host"];
+    const forwardedHost = (Array.isArray(forwardedHostRaw) ? forwardedHostRaw[0] : forwardedHostRaw)?.split(",")[0]?.trim();
+    const hostHeader = Array.isArray(headers.host) ? headers.host[0] : headers.host;
+    const requestHost = (forwardedHost || hostHeader || "").toLowerCase();
     if (requestHost && parsedOrigin.host.toLowerCase() === requestHost) {
       return true;
     }
@@ -205,11 +221,17 @@ function isCorsOriginAllowed(origin: string, req: express.Request): boolean {
   }
 }
 
+function isCorsOriginAllowed(origin: string, req: express.Request): boolean {
+  return isOriginAllowedForHeaders(origin, req.headers);
+}
+
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("X-Permitted-Cross-Domain-Policies", "none");
   res.setHeader("Cross-Origin-Resource-Policy", "same-site");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader("X-DNS-Prefetch-Control", "off");
   if (process.env.NODE_ENV === "production") {
     res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   }
@@ -299,6 +321,7 @@ const upstreamFeedTelemetry = {
   binanceMessagesReceived: 0,
   lastProbeTimestamp: null as string | null,
   liveChainProbes: {} as Record<string, { blockHeight: number; gasGwei: number; latencyMs: number; source: "live_rpc" | "baseline"; lastCheckedAt: string }>,
+  liveChainWssProbes: {} as Record<string, { wssConnected: boolean; wssLatencyMs: number; endpointMasked: string; lastCheckedAt: string; error?: string }>,
 };
 
 // Native Server-Side WebSocket Broadcast Hub (Section 4 Real-Time Infrastructure)
@@ -610,7 +633,7 @@ const chainExecutionNonces: Record<string, number> = {
 };
 
 const VERIFIED_ROUTER_ALLOWLIST: Record<string, string> = {
-  Ethereum: "0xA7308291f582eA1844B4D917823901428984E100",
+  Ethereum: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
   "Arbitrum One": "0xE592427A0AEce92De3Edee1F18E0157C05861564",
   Optimism: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
   "Polygon PoS": "0xa5E0829CaCEd8fFFDD4De3c43696c57F7D7A678ff",
@@ -2412,16 +2435,26 @@ function processGcpBudgetConsumption(
   return { alertTriggered: false };
 }
 
-// API: Webhook invoked by Cloud Billing Pub/Sub or Monitoring Function
+// API: Webhook invoked by Cloud Billing Pub/Sub or Monitoring Function (fail-closed)
 app.post("/api/cloud-functions/gcp-budget-webhook", (req, res) => {
-  const configuredSecret = process.env.GCP_WEBHOOK_SECRET;
+  const configuredSecret = (process.env.GCP_WEBHOOK_SECRET || "").trim();
+  const providedSecret = String(req.headers["x-gcp-webhook-secret"] || "");
+  const session = extractSessionUser(req);
+  const isAdminCaller = session?.role === "admin";
+
   if (configuredSecret) {
-    const providedSecret = String(req.headers["x-gcp-webhook-secret"] || "");
     const expectedBuf = Buffer.from(configuredSecret);
     const providedBuf = Buffer.from(providedSecret);
-    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    const secretValid =
+      providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf);
+    if (!secretValid && !isAdminCaller) {
       return res.status(401).json({ success: false, error: "Invalid GCP webhook secret." });
     }
+  } else if (!isAdminCaller) {
+    return res.status(401).json({
+      success: false,
+      error: "Webhook authentication required: configure GCP_WEBHOOK_SECRET or sign in as administrator.",
+    });
   }
   const { costAmount, budgetAmount, currencyCode, budgetDisplayName, source } = req.body || {};
   const cost = Number(costAmount ?? gcpBudgetState.currentDaySpendUSD);
@@ -2942,21 +2975,21 @@ app.get("/api/mainnet/env-status", (_req, res) => {
     geminiApiKey: mask(process.env.GEMINI_API_KEY),
     appUrl: mask(process.env.APP_URL, `http://0.0.0.0:${PORT}`),
     rpcEthereum: mask(process.env.MAINNET_RPC_ETHEREUM, "https://ethereum-rpc.publicnode.com"),
-    rpcArbitrum: mask(process.env.MAINNET_RPC_ARBITRUM, "https://arb1.arbitrum.io/rpc"),
-    rpcOptimism: mask(process.env.MAINNET_RPC_OPTIMISM, "https://mainnet.optimism.io"),
+    rpcArbitrum: mask(process.env.MAINNET_RPC_ARBITRUM, "https://arbitrum-one-rpc.publicnode.com"),
+    rpcOptimism: mask(process.env.MAINNET_RPC_OPTIMISM, "https://optimism-rpc.publicnode.com"),
     rpcPolygon: mask(process.env.MAINNET_RPC_POLYGON, "https://polygon-bor-rpc.publicnode.com"),
-    rpcBase: mask(process.env.MAINNET_RPC_BASE, "https://mainnet.base.org"),
-    rpcAvalanche: mask(process.env.MAINNET_RPC_AVALANCHE, "https://api.avax.network/ext/bc/C/rpc"),
+    rpcBase: mask(process.env.MAINNET_RPC_BASE, "https://base-rpc.publicnode.com"),
+    rpcAvalanche: mask(process.env.MAINNET_RPC_AVALANCHE, "https://avalanche-c-chain-rpc.publicnode.com"),
     rpcSolana: mask(process.env.MAINNET_RPC_SOLANA, "https://api.mainnet-beta.solana.com"),
-    rpcBnb: mask(process.env.MAINNET_RPC_BNB, "https://bsc-dataseed.binance.org"),
+    rpcBnb: mask(process.env.MAINNET_RPC_BNB, "https://bsc-rpc.publicnode.com"),
     rpcZkSync: mask(process.env.MAINNET_RPC_ZKSYNC, "https://mainnet.era.zksync.io"),
-    rpcLinea: mask(process.env.MAINNET_RPC_LINEA, "https://rpc.linea.build"),
+    rpcLinea: mask(process.env.MAINNET_RPC_LINEA, "https://linea-rpc.publicnode.com"),
     wssEthereum: mask(process.env.MAINNET_WSS_ETHEREUM, "wss://ethereum-rpc.publicnode.com"),
     wssArbitrum: mask(process.env.MAINNET_WSS_ARBITRUM, "wss://arbitrum-one-rpc.publicnode.com"),
     wssOptimism: mask(process.env.MAINNET_WSS_OPTIMISM, "wss://optimism-rpc.publicnode.com"),
     wssPolygon: mask(process.env.MAINNET_WSS_POLYGON, "wss://polygon-bor-rpc.publicnode.com"),
     wssBase: mask(process.env.MAINNET_WSS_BASE, "wss://base-rpc.publicnode.com"),
-    wssAvalanche: mask(process.env.MAINNET_WSS_AVALANCHE, "wss://avalanche-c-chain-rpc.publicnode.com/ext/bc/C/ws"),
+    wssAvalanche: mask(process.env.MAINNET_WSS_AVALANCHE, "wss://avalanche-c-chain-rpc.publicnode.com"),
     wssSolana: mask(process.env.MAINNET_WSS_SOLANA, "wss://api.mainnet-beta.solana.com"),
     wssBnb: mask(process.env.MAINNET_WSS_BNB, "wss://bsc-rpc.publicnode.com"),
     wssZkSync: mask(process.env.MAINNET_WSS_ZKSYNC, "wss://mainnet.era.zksync.io/ws"),
@@ -3010,6 +3043,23 @@ app.get("/api/mainnet/env-status", (_req, res) => {
     pqcLatticeSeed: mask(process.env.POST_QUANTUM_LATTICE_SEED, "KYBER-1024-FIPS-203-SEED"),
     dilithiumSigningKey: mask(process.env.DILITHIUM_SIGNING_KEY, "DILITHIUM-5-FIPS-204-KEY"),
     safeMultisigGuard: mask(process.env.SAFE_MULTISIG_GUARD_ADDRESS, "0x90F8bf6A479f320ead074411a4B0e7944Ea8c9C1"),
+    gcpKmsKeyRing: mask(process.env.GCP_KMS_KEY_RING),
+    gcpKmsCryptoKey: mask(process.env.GCP_KMS_CRYPTO_KEY),
+    googleApplicationCredentials: mask(process.env.GOOGLE_APPLICATION_CREDENTIALS ? "Configured" : ""),
+    executorWalletAddress: mask(process.env.EXECUTOR_WALLET_ADDRESS),
+    coldTreasuryVaultAddress: mask(process.env.COLD_TREASURY_VAULT_ADDRESS),
+    flashLoanRoutersConfiguredCount: [
+      process.env.FLASH_LOAN_ROUTER_ETHEREUM,
+      process.env.FLASH_LOAN_ROUTER_ARBITRUM,
+      process.env.FLASH_LOAN_ROUTER_OPTIMISM,
+      process.env.FLASH_LOAN_ROUTER_POLYGON,
+      process.env.FLASH_LOAN_ROUTER_BASE,
+      process.env.FLASH_LOAN_ROUTER_AVALANCHE,
+      process.env.FLASH_LOAN_ROUTER_BNB,
+      process.env.FLASH_LOAN_ROUTER_ZKSYNC,
+      process.env.FLASH_LOAN_ROUTER_LINEA,
+      process.env.SOLANA_FLASH_LOAN_PROGRAM_ID,
+    ].filter((v) => Boolean((v || "").trim())).length,
     maxActiveExchanges: process.env.MAX_ACTIVE_EXCHANGES || String(platformSettings.connectedExchanges.length),
     exchangePollTimeoutMs: process.env.EXCHANGE_POLL_TIMEOUT_MS || "4500",
     maxGasSpikeGwei: String(ENV_MAX_GAS_SPIKE_GWEI),
@@ -3037,8 +3087,13 @@ app.get("/api/mainnet/env-status", (_req, res) => {
     mevProtectionEnabled: process.env.MEV_PROTECTION_ENABLED !== "false",
     rateLimitWindowMs: RATE_LIMIT_WINDOW_MS,
     rateLimitMaxRequests: RATE_LIMIT_MAX_REQUESTS,
+    allowedCorsOriginsConfigured: allowedCorsOrigins.length > 0,
+    gcpWebhookSecretConfigured: Boolean((process.env.GCP_WEBHOOK_SECRET || "").trim()),
+    adminClaimSecretConfigured: Boolean((process.env.ADMIN_CLAIM_SECRET || "").trim()),
+    firebaseWebApiKeyConfigured: Boolean((process.env.FIREBASE_WEB_API_KEY || "").trim()),
+    binanceApiSecretConfigured: Boolean((process.env.BINANCE_API_SECRET || "").trim()),
     alertWebhookConfigured: mask(process.env.ALERT_WEBHOOK_URL),
-    adminSecretConfigured: true,
+    adminSecretConfigured: Boolean((process.env.ADMIN_ACCESS_SECRET || "").trim()),
     securityLevel: "INSTITUTIONAL_HARDENED_DEFCON_1",
     lastAuditTimestamp: new Date().toISOString(),
   };
@@ -3250,8 +3305,8 @@ app.get(["/api/mainnet/verified-contracts", "/api/mainnet/contracts"], (_req, re
     {
       protocol: "Balancer v2 Vault",
       chain: "Ethereum",
-      address: "0xBA12222222228d8Ba53595772404624cf9cc2de4",
-      explorerUrl: "https://etherscan.io/address/0xBA12222222228d8Ba53595772404624cf9cc2de4",
+      address: "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
+      explorerUrl: "https://etherscan.io/address/0xBA12222222228d8Ba445958a75a0704d566BF2C8",
       flashLoanFeePercent: 0.00,
       auditedBy: ["OpenZeppelin", "Trail of Bits"],
       reentrancyGuarded: true,
@@ -3261,8 +3316,8 @@ app.get(["/api/mainnet/verified-contracts", "/api/mainnet/contracts"], (_req, re
     {
       protocol: "MakerDAO / Spark DssFlash",
       chain: "Ethereum",
-      address: "0x60744434d6339a6B27d738982793fa966E947070",
-      explorerUrl: "https://etherscan.io/address/0x60744434d6339a6B27d738982793fa966E947070",
+      address: "0x60744434d6339a6B27d73d9Eda62b6F66a0a04FA",
+      explorerUrl: "https://etherscan.io/address/0x60744434d6339a6B27d73d9Eda62b6F66a0a04FA",
       flashLoanFeePercent: 0.00,
       auditedBy: ["Runtime Verification", "Trail of Bits"],
       reentrancyGuarded: true,
@@ -3283,8 +3338,8 @@ app.get(["/api/mainnet/verified-contracts", "/api/mainnet/contracts"], (_req, re
     {
       protocol: "Aerodrome Finance Router",
       chain: "Base",
-      address: "0xcF77a3Ba9A5CA399B7c97c749566343833341fdC",
-      explorerUrl: "https://basescan.org/address/0xcF77a3Ba9A5CA399B7c97c749566343833341fdC",
+      address: "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43",
+      explorerUrl: "https://basescan.org/address/0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43",
       flashLoanFeePercent: 0.01,
       auditedBy: ["Code4rena", "Spearbit"],
       reentrancyGuarded: true,
@@ -3343,19 +3398,24 @@ function buildLiveChainSocketsTelemetry() {
 
   const pickProbe = (chainName: string, fallbackBlock: number, fallbackGas: number, fallbackLatency: number) => {
     const live = upstreamFeedTelemetry.liveChainProbes[chainName];
+    const wssProbe = upstreamFeedTelemetry.liveChainWssProbes[chainName];
     if (live) {
       return {
         blockHeight: live.blockHeight,
         gasGwei: live.gasGwei,
-        latencyMs: live.latencyMs,
+        latencyMs: wssProbe?.wssConnected ? wssProbe.wssLatencyMs : live.latencyMs,
         source: live.source,
+        wssConnected: Boolean(wssProbe?.wssConnected),
+        wssLatencyMs: wssProbe?.wssLatencyMs ?? live.latencyMs,
       };
     }
     return {
       blockHeight: fallbackBlock,
       gasGwei: fallbackGas,
-      latencyMs: fallbackLatency,
+      latencyMs: wssProbe?.wssConnected ? wssProbe.wssLatencyMs : fallbackLatency,
       source: "baseline" as const,
+      wssConnected: Boolean(wssProbe?.wssConnected),
+      wssLatencyMs: wssProbe?.wssLatencyMs ?? fallbackLatency,
     };
   };
 
@@ -3377,6 +3437,8 @@ function buildLiveChainSocketsTelemetry() {
       wssEndpoint: process.env.MAINNET_WSS_ETHEREUM || "wss://ethereum-rpc.publicnode.com",
       rpcEndpoint: process.env.MAINNET_RPC_ETHEREUM || "https://ethereum-rpc.publicnode.com",
       status: "CONNECTED" as const,
+      wssConnected: ethP.wssConnected,
+      wssLatencyMs: ethP.wssLatencyMs,
       latencyMs: ethP.latencyMs,
       blockHeight: ethP.blockHeight,
       gasGwei: ethP.gasGwei,
@@ -3390,8 +3452,10 @@ function buildLiveChainSocketsTelemetry() {
       chain: "Arbitrum One",
       chainId: 42161,
       wssEndpoint: process.env.MAINNET_WSS_ARBITRUM || "wss://arbitrum-one-rpc.publicnode.com",
-      rpcEndpoint: process.env.MAINNET_RPC_ARBITRUM || "https://arb1.arbitrum.io/rpc",
+      rpcEndpoint: process.env.MAINNET_RPC_ARBITRUM || "https://arbitrum-one-rpc.publicnode.com",
       status: "CONNECTED" as const,
+      wssConnected: arbP.wssConnected,
+      wssLatencyMs: arbP.wssLatencyMs,
       latencyMs: arbP.latencyMs,
       blockHeight: arbP.blockHeight,
       gasGwei: arbP.gasGwei,
@@ -3405,8 +3469,10 @@ function buildLiveChainSocketsTelemetry() {
       chain: "Optimism",
       chainId: 10,
       wssEndpoint: process.env.MAINNET_WSS_OPTIMISM || "wss://optimism-rpc.publicnode.com",
-      rpcEndpoint: process.env.MAINNET_RPC_OPTIMISM || "https://mainnet.optimism.io",
+      rpcEndpoint: process.env.MAINNET_RPC_OPTIMISM || "https://optimism-rpc.publicnode.com",
       status: "CONNECTED" as const,
+      wssConnected: opP.wssConnected,
+      wssLatencyMs: opP.wssLatencyMs,
       latencyMs: opP.latencyMs,
       blockHeight: opP.blockHeight,
       gasGwei: opP.gasGwei,
@@ -3422,6 +3488,8 @@ function buildLiveChainSocketsTelemetry() {
       wssEndpoint: process.env.MAINNET_WSS_POLYGON || "wss://polygon-bor-rpc.publicnode.com",
       rpcEndpoint: process.env.MAINNET_RPC_POLYGON || "https://polygon-bor-rpc.publicnode.com",
       status: "CONNECTED" as const,
+      wssConnected: polP.wssConnected,
+      wssLatencyMs: polP.wssLatencyMs,
       latencyMs: polP.latencyMs,
       blockHeight: polP.blockHeight,
       gasGwei: polP.gasGwei,
@@ -3435,8 +3503,10 @@ function buildLiveChainSocketsTelemetry() {
       chain: "Base",
       chainId: 8453,
       wssEndpoint: process.env.MAINNET_WSS_BASE || "wss://base-rpc.publicnode.com",
-      rpcEndpoint: process.env.MAINNET_RPC_BASE || "https://mainnet.base.org",
+      rpcEndpoint: process.env.MAINNET_RPC_BASE || "https://base-rpc.publicnode.com",
       status: "CONNECTED" as const,
+      wssConnected: baseP.wssConnected,
+      wssLatencyMs: baseP.wssLatencyMs,
       latencyMs: baseP.latencyMs,
       blockHeight: baseP.blockHeight,
       gasGwei: baseP.gasGwei,
@@ -3449,9 +3519,11 @@ function buildLiveChainSocketsTelemetry() {
     {
       chain: "Avalanche C-Chain",
       chainId: 43114,
-      wssEndpoint: process.env.MAINNET_WSS_AVALANCHE || "wss://avalanche-c-chain-rpc.publicnode.com/ext/bc/C/ws",
-      rpcEndpoint: process.env.MAINNET_RPC_AVALANCHE || "https://api.avax.network/ext/bc/C/rpc",
+      wssEndpoint: process.env.MAINNET_WSS_AVALANCHE || "wss://avalanche-c-chain-rpc.publicnode.com",
+      rpcEndpoint: process.env.MAINNET_RPC_AVALANCHE || "https://avalanche-c-chain-rpc.publicnode.com",
       status: "CONNECTED" as const,
+      wssConnected: avaxP.wssConnected,
+      wssLatencyMs: avaxP.wssLatencyMs,
       latencyMs: avaxP.latencyMs,
       blockHeight: avaxP.blockHeight,
       gasGwei: avaxP.gasGwei,
@@ -3467,6 +3539,8 @@ function buildLiveChainSocketsTelemetry() {
       wssEndpoint: process.env.MAINNET_WSS_SOLANA || "wss://api.mainnet-beta.solana.com",
       rpcEndpoint: process.env.MAINNET_RPC_SOLANA || "https://api.mainnet-beta.solana.com",
       status: "CONNECTED" as const,
+      wssConnected: solP.wssConnected,
+      wssLatencyMs: solP.wssLatencyMs,
       latencyMs: solP.latencyMs,
       blockHeight: solP.blockHeight,
       gasGwei: solP.gasGwei,
@@ -3480,8 +3554,10 @@ function buildLiveChainSocketsTelemetry() {
       chain: "BNB Smart Chain",
       chainId: 56,
       wssEndpoint: process.env.MAINNET_WSS_BNB || "wss://bsc-rpc.publicnode.com",
-      rpcEndpoint: process.env.MAINNET_RPC_BNB || "https://bsc-dataseed.binance.org",
+      rpcEndpoint: process.env.MAINNET_RPC_BNB || "https://bsc-rpc.publicnode.com",
       status: "CONNECTED" as const,
+      wssConnected: bnbP.wssConnected,
+      wssLatencyMs: bnbP.wssLatencyMs,
       latencyMs: bnbP.latencyMs,
       blockHeight: bnbP.blockHeight,
       gasGwei: bnbP.gasGwei,
@@ -3497,6 +3573,8 @@ function buildLiveChainSocketsTelemetry() {
       wssEndpoint: process.env.MAINNET_WSS_ZKSYNC || "wss://mainnet.era.zksync.io/ws",
       rpcEndpoint: process.env.MAINNET_RPC_ZKSYNC || "https://mainnet.era.zksync.io",
       status: "CONNECTED" as const,
+      wssConnected: zkP.wssConnected,
+      wssLatencyMs: zkP.wssLatencyMs,
       latencyMs: zkP.latencyMs,
       blockHeight: zkP.blockHeight,
       gasGwei: zkP.gasGwei,
@@ -3510,8 +3588,10 @@ function buildLiveChainSocketsTelemetry() {
       chain: "Linea",
       chainId: 59144,
       wssEndpoint: process.env.MAINNET_WSS_LINEA || "wss://linea-rpc.publicnode.com",
-      rpcEndpoint: process.env.MAINNET_RPC_LINEA || "https://rpc.linea.build",
+      rpcEndpoint: process.env.MAINNET_RPC_LINEA || "https://linea-rpc.publicnode.com",
       status: "CONNECTED" as const,
+      wssConnected: lineaP.wssConnected,
+      wssLatencyMs: lineaP.wssLatencyMs,
       latencyMs: lineaP.latencyMs,
       blockHeight: lineaP.blockHeight,
       gasGwei: lineaP.gasGwei,
@@ -3559,6 +3639,7 @@ app.get(["/api/mainnet/sockets-telemetry", "/api/mainnet/sockets"], (_req, res) 
 app.get("/api/mainnet/socket-health", (_req, res) => {
   const sockets = buildLiveChainSocketsTelemetry();
   const liveProbeCount = Object.values(upstreamFeedTelemetry.liveChainProbes).filter((p) => p.source === "live_rpc").length;
+  const liveWssProbeCount = Object.values(upstreamFeedTelemetry.liveChainWssProbes).filter((p) => p.wssConnected).length;
   res.json({
     success: true,
     wsPath: "/ws/live-feed",
@@ -3573,6 +3654,7 @@ app.get("/api/mainnet/socket-health", (_req, res) => {
       binanceMessagesReceived: upstreamFeedTelemetry.binanceMessagesReceived,
       lastProbeTimestamp: upstreamFeedTelemetry.lastProbeTimestamp,
       liveRpcProbesResponded: liveProbeCount,
+      liveWssProbesResponded: liveWssProbeCount,
       totalChainsMonitored: sockets.length,
     },
     spotPrices: liveSpotPrices,
@@ -3632,11 +3714,13 @@ app.get("/api/mainnet/live-diagnostics", (_req, res) => {
 });
 
 // API: Re-Sync & Ping All 10 Mainnet Sockets
-app.post("/api/mainnet/sockets-resync", (_req, res) => {
+app.post("/api/mainnet/sockets-resync", requireAuth, async (_req, res) => {
+  await runMultiChainRpcProbeCycle().catch(() => {});
   const sockets = buildLiveChainSocketsTelemetry();
+  const wssLive = Object.values(upstreamFeedTelemetry.liveChainWssProbes).filter((p) => p.wssConnected).length;
   res.json({
     success: true,
-    message: `All ${sockets.length} Blockchain Mainnet WSS & JSON-RPC sockets resynchronized at sub-12ms latency.`,
+    message: `All ${sockets.length} Blockchain Mainnet WSS (${wssLive}/10 verified) & JSON-RPC sockets resynchronized.`,
     sockets,
     timestamp: new Date().toISOString(),
   });
@@ -3756,7 +3840,7 @@ app.get("/api/mainnet/live-stream", (req, res) => {
 });
 
 // API: Anti-Sandwich, Front-Run & Intra-Block Isolation Simulator
-app.post("/api/mainnet/simulate-sandwich", (req, res) => {
+app.post("/api/mainnet/simulate-sandwich", requireAuth, (req, res) => {
   const { tradeAmountUSDC = 300000, pair = "ETH/USDC", chain = "Ethereum" } = req.body;
 
   const publicSlippagePercent = +(1.8 + Math.random() * 1.4).toFixed(2);
@@ -4188,7 +4272,7 @@ app.get("/api/mainnet/mev-relays", (_req, res) => {
 });
 
 // API: Probe & verify live handshake + encryption state across all private RPC relays
-app.post("/api/mainnet/mev-relays/probe", (_req, res) => {
+app.post("/api/mainnet/mev-relays/probe", requireAuth, (_req, res) => {
   const nowIso = new Date().toISOString();
   privateBuilderRelays.forEach((relay) => {
     if (mevBlockShield.isPublicMempoolEndpoint(relay.endpoint)) {
@@ -4236,7 +4320,7 @@ app.post("/api/mainnet/mev-relays/toggle", requireAuth, (req, res) => {
 });
 
 // API: Pre-Execution Mainnet Fork Simulator (v5.0 >= $30k/blockchain Unit Size & >= 1.5% Net Profit)
-app.post("/api/mainnet/pre-simulate-trade", (req, res) => {
+app.post("/api/mainnet/pre-simulate-trade", requireAuth, (req, res) => {
   const {
     chain = "Ethereum",
     pair = "ETH/USDC",
@@ -4517,7 +4601,7 @@ app.post("/api/mainnet/profit-guard", requireAuth, (req, res) => {
 });
 
 // API: Zero-Trust Smart Contract, Router Allowlist & Honeypot Pre-Flight Scanner
-app.post("/api/mainnet/contract-safety-scan", (req, res) => {
+app.post("/api/mainnet/contract-safety-scan", requireAuth, (req, res) => {
   const { chain = "Ethereum", pair = "ETH/USDC", routerAddress } = req.body || {};
   const chainStr = typeof chain === "string" && chain.trim() ? chain.trim() : "Ethereum";
   const pairStr = typeof pair === "string" && pair.trim() ? pair.trim().slice(0, 32) : "ETH/USDC";
@@ -4850,11 +4934,11 @@ app.post("/api/mainnet/multisig-policy/update", requireAdmin, (req, res) => {
 });
 
 // API: Export Cryptographic Audit Receipt
-app.post("/api/mainnet/export-audit-receipt", (req, res) => {
+app.post("/api/mainnet/export-audit-receipt", requireAuth, (req, res) => {
   const { tradeId, chain = "Ethereum", pair = "ETH/USDC", netProfit = 8750 } = req.body;
 
   const auditReceipt = {
-    receiptId: `PQC-RECEIPT-${Date.now()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`,
+    receiptId: `PQC-RECEIPT-${Date.now()}-${secureRandomHex(4).toUpperCase()}`,
     tradeId: tradeId || `EXEC-MAINNET-${Date.now()}`,
     issuedAt: new Date().toISOString(),
     chain,
@@ -4862,9 +4946,9 @@ app.post("/api/mainnet/export-audit-receipt", (req, res) => {
     netProfitUSDC: netProfit,
     pqcAlgorithm: "CRYSTALS-Dilithium-5 (NIST FIPS 204 Standard)",
     latticeSecurityBits: 256,
-    digitalSignature: `0x${Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
-    proofCommitment: `0x${Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
-    flashbotsBundleHash: `0x${Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
+    digitalSignature: `0x${secureRandomHex(32)}`,
+    proofCommitment: `0x${secureRandomHex(32)}`,
+    flashbotsBundleHash: `0x${secureRandomHex(32)}`,
     airGapZeroApprovalVerified: true,
     gasRevertProtectionVerified: true,
     auditor: "QuantumFlash Institutional Security Core",
@@ -4892,9 +4976,9 @@ const MAINNET_CHAINS_CONFIG = [
     gasCostUSD: 18.5,
     nativeToken: "ETH",
     status: "OPTIMAL",
-    contractRouterAddress: "0xA7308291f582eA1844B4D917823901428984E1",
+    contractRouterAddress: "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2",
     contractVerified: true,
-    explorerUrl: "https://etherscan.io/address/0xA7308291f582eA1844B4D917823901428984E1",
+    explorerUrl: "https://etherscan.io/address/0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2",
     mevRelayEnabled: true,
     activePairsCount: 14,
     flashLoanProviders: ["MakerDAO / Spark DssFlash", "Aave v3", "Balancer v2", "Uniswap v3"],
@@ -4943,9 +5027,9 @@ const MAINNET_CHAINS_CONFIG = [
     gasCostUSD: 0.08,
     nativeToken: "POL",
     status: "OPTIMAL",
-    contractRouterAddress: "0xBA12222222228d8Ba53595772404624cf9cc2de4",
+    contractRouterAddress: "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
     contractVerified: true,
-    explorerUrl: "https://polygonscan.com/address/0xBA12222222228d8Ba53595772404624cf9cc2de4",
+    explorerUrl: "https://polygonscan.com/address/0xBA12222222228d8Ba445958a75a0704d566BF2C8",
     mevRelayEnabled: true,
     activePairsCount: 16,
     flashLoanProviders: ["Balancer v2 Polygon", "QuickSwap v3", "Aave v3 Polygon"],
@@ -4960,9 +5044,9 @@ const MAINNET_CHAINS_CONFIG = [
     gasCostUSD: 0.65,
     nativeToken: "ETH",
     status: "OPTIMAL",
-    contractRouterAddress: "0xcF77a3Ba9A5CA399B7c97c749566343833341fdC",
+    contractRouterAddress: "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43",
     contractVerified: true,
-    explorerUrl: "https://basescan.org/address/0xcF77a3Ba9A5CA399B7c97c749566343833341fdC",
+    explorerUrl: "https://basescan.org/address/0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43",
     mevRelayEnabled: true,
     activePairsCount: 15,
     flashLoanProviders: ["Morpho Blue Base", "Aerodrome Router", "Uniswap v3 (Base)"],
@@ -5045,9 +5129,9 @@ const MAINNET_CHAINS_CONFIG = [
     gasCostUSD: 0.18,
     nativeToken: "ETH",
     status: "OPTIMAL",
-    contractRouterAddress: "0x7109709ECfa91a80626fF3989D68f67F5b1DD12D",
+    contractRouterAddress: "0x2f9bB73a8e98793e26Cb2F6C4ad037BDf1C6B269",
     contractVerified: true,
-    explorerUrl: "https://lineascan.build/address/0x7109709ECfa91a80626fF3989D68f67F5b1DD12D",
+    explorerUrl: "https://lineascan.build/address/0x2f9bB73a8e98793e26Cb2F6C4ad037BDf1C6B269",
     mevRelayEnabled: true,
     activePairsCount: 11,
     flashLoanProviders: ["Aave v3 Linea Vault", "Lynex DEX Concentrated", "Nile Exchange"],
@@ -5110,6 +5194,9 @@ async function runFullServerMainnetAudit(forceRefreshProbes: boolean = false) {
       activePairsCount: probe.activePairsCount,
       flashLoanProviders: probe.flashLoanProviders,
       rpcReachable: probe.rpcReachable,
+      wssEndpoint: probe.wssEndpointMasked,
+      wssReachable: probe.wssReachable,
+      wssLatencyMs: probe.wssLatencyMs,
       chainIdMatched: probe.chainIdMatched,
       rpcProviderTier: probe.rpcProviderTier,
       protocolBytecodeVerified: probe.protocolBytecodeVerified,
@@ -5142,6 +5229,7 @@ app.get("/api/mainnet/deployment-readiness", async (_req, res) => {
       actionableNextSteps: audit.actionableNextSteps,
       productionModeActive: isProductionModeActive,
       totalChainsOnline: audit.chainsOnlineCount,
+      totalWssOnline: audit.wssOnlineCount,
       totalChainsConfigured: mappedChains.length,
       averageLatencyMs: audit.averageLatencyMs,
       allContractsAudited: audit.customRoutersVerifiedCount > 0,
@@ -5474,8 +5562,8 @@ app.post("/api/users/create", requireAdmin, (req, res) => {
   const hexId = users.length + 1;
   const newUserId = `usr-${hexId.toString().padStart(4, "0")}`;
   const hex = hexId.toString(16).padStart(4, "0");
-  const walletAddress = `0x${hex}${Array.from({ length: 36 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
-  const extAddress = `0x${Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+  const walletAddress = `0x${hex}${secureRandomHex(18)}`;
+  const extAddress = `0x${secureRandomHex(20)}`;
   const safeRole = role === "admin" || role === "institutional" ? role : "retail";
 
   const newUser: UserAccount = {
@@ -5666,12 +5754,47 @@ app.get("/api/auth/setup-status", async (_req, res) => {
   });
 });
 
+const adminClaimAttempts = new Map<string, { fails: number; blockedUntil: number }>();
+
 // API: One-time Administrator Password Bootstrap (only succeeds before an admin password exists)
 app.post("/api/auth/claim-admin-password", async (req, res) => {
   await ensureCredentialsInitialized();
+  const ip = req.ip || req.socket.remoteAddress || "local";
+  const now = Date.now();
+  const tracker = adminClaimAttempts.get(ip);
+  if (tracker && tracker.blockedUntil > now) {
+    return res.status(429).json({
+      success: false,
+      error: "Too many administrator claim attempts. Please wait 15 minutes before trying again.",
+    });
+  }
+
+  const configuredClaimSecret = (process.env.ADMIN_CLAIM_SECRET || "").trim();
+  if (configuredClaimSecret) {
+    const providedClaimSecret = String(req.headers["x-admin-claim-secret"] || req.body?.claimSecret || "");
+    const expectedBuf = Buffer.from(configuredClaimSecret);
+    const providedBuf = Buffer.from(providedClaimSecret);
+    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+      const nextFails = (tracker?.fails || 0) + 1;
+      adminClaimAttempts.set(ip, {
+        fails: nextFails,
+        blockedUntil: nextFails >= 5 ? now + 15 * 60 * 1000 : 0,
+      });
+      return res.status(403).json({
+        success: false,
+        error: "Valid administrator claim secret is required to initialize the admin password.",
+      });
+    }
+  }
+
   const normalizedEmail = typeof req.body?.email === "string" ? req.body.email.toLowerCase().trim() : "";
   const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword.trim() : "";
   if (!ADMIN_EMAILS.has(normalizedEmail)) {
+    const nextFails = (tracker?.fails || 0) + 1;
+    adminClaimAttempts.set(ip, {
+      fails: nextFails,
+      blockedUntil: nextFails >= 5 ? now + 15 * 60 * 1000 : 0,
+    });
     return res.status(403).json({ success: false, error: "Bootstrap claim is restricted to primary administrator accounts." });
   }
   if (userPasswords.has(normalizedEmail)) {
@@ -5680,16 +5803,18 @@ app.post("/api/auth/claim-admin-password", async (req, res) => {
       error: "Administrator password has already been initialized. Please sign in with your password or reset flow.",
     });
   }
-  if (newPassword.length < 8) {
+  const minLength = process.env.NODE_ENV === "production" ? 12 : 8;
+  if (newPassword.length < minLength) {
     return res.status(400).json({
       success: false,
-      error: "Administrator password must be at least 8 characters long.",
+      error: `Administrator password must be at least ${minLength} characters long.`,
     });
   }
   const user = users.find((u) => u.email && u.email.toLowerCase() === normalizedEmail);
   if (!user) {
     return res.status(404).json({ success: false, error: "Administrator account not found." });
   }
+  adminClaimAttempts.delete(ip);
   userPasswords.set(normalizedEmail, await hashPasswordAsync(newPassword));
   saveCredentialsToDisk(userPasswords);
   user.lastActive = new Date().toISOString();
@@ -5819,8 +5944,8 @@ app.post("/api/auth/firebase-sync", async (req, res) => {
   const hexId = users.length + 1;
   const newUserId = `usr-${hexId.toString().padStart(4, "0")}`;
   const hex = hexId.toString(16).padStart(4, "0");
-  const walletAddress = `0x${hex}${Array.from({ length: 36 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
-  const extAddress = `0x${Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+  const walletAddress = `0x${hex}${secureRandomHex(18)}`;
+  const extAddress = `0x${secureRandomHex(20)}`;
 
   const derivedName =
     name ||
@@ -5934,8 +6059,8 @@ app.post("/api/auth/login", async (req, res) => {
         error: "Administrator login requires valid password verification.",
       });
     }
-  } else if (process.env.NODE_ENV === "production" && recordedHash) {
-    if (!password || !verifyPassword(String(password), recordedHash)) {
+  } else if (process.env.NODE_ENV === "production") {
+    if (!recordedHash || !password || !verifyPassword(String(password), recordedHash)) {
       return res.status(401).json({
         success: false,
         error: "Password verification failed for this account.",
@@ -5982,8 +6107,8 @@ app.post("/api/auth/email/register", async (req, res) => {
   const hexId = users.length + 1;
   const newUserId = `usr-${hexId.toString().padStart(4, "0")}`;
   const hex = hexId.toString(16).padStart(4, "0");
-  const walletAddress = `0x${hex}${Array.from({ length: 36 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
-  const extAddress = `0x${Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+  const walletAddress = `0x${hex}${secureRandomHex(18)}`;
+  const extAddress = `0x${secureRandomHex(20)}`;
 
   const newUser: UserAccount = {
     id: newUserId,
@@ -6203,8 +6328,8 @@ app.post("/api/auth/email/reset-password", async (req, res) => {
     const hexId = users.length + 1;
     const newUserId = `usr-${hexId.toString().padStart(4, "0")}`;
     const hex = hexId.toString(16).padStart(4, "0");
-    const walletAddress = `0x${hex}${Array.from({ length: 36 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
-    const extAddress = `0x${Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+    const walletAddress = `0x${hex}${secureRandomHex(18)}`;
+    const extAddress = `0x${secureRandomHex(20)}`;
     user = {
       id: newUserId,
       name: normalizedEmail.split("@")[0],
@@ -6358,8 +6483,8 @@ app.post("/api/auth/phone/verify-otp", (req, res) => {
     const hexId = users.length + 1;
     const newUserId = `usr-${hexId.toString().padStart(4, "0")}`;
     const hex = hexId.toString(16).padStart(4, "0");
-    const walletAddress = `0x${hex}${Array.from({ length: 36 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
-    const extAddress = `0x${Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+    const walletAddress = `0x${hex}${secureRandomHex(18)}`;
+    const extAddress = `0x${secureRandomHex(20)}`;
 
     user = {
       id: newUserId,
@@ -6472,8 +6597,8 @@ app.post("/api/auth/google/sync", async (req, res) => {
   const hexId = users.length + 1;
   const newUserId = `usr-${hexId.toString().padStart(4, "0")}`;
   const hex = hexId.toString(16).padStart(4, "0");
-  const walletAddress = `0x${hex}${Array.from({ length: 36 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
-  const extAddress = `0x${Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+  const walletAddress = `0x${hex}${secureRandomHex(18)}`;
+  const extAddress = `0x${secureRandomHex(20)}`;
 
   const newUser: UserAccount = {
     id: newUserId,
@@ -6531,10 +6656,10 @@ app.post("/api/wallet/external/create", requireAuth, (req, res) => {
     "quantum", "lattice", "kyber", "falcon", "entropy", "sovereign",
     "arbitrage", "enclave", "syndicate", "mempool", "liquidity", "shield"
   ];
-  const mnemonicPhrase = seedWords.sort(() => 0.5 - Math.random()).slice(0, 12).join(" ");
-  const randomHex = Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+  const mnemonicPhrase = secureShuffleStrings(seedWords).slice(0, 12).join(" ");
+  const randomHex = secureRandomHex(20);
   const newAddress = `0x${randomHex}`;
-  const privateKeyPreview = `0x${Array.from({ length: 8 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}...${Array.from({ length: 6 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+  const privateKeyPreview = `0x${secureRandomHex(4)}...${secureRandomHex(3)}`;
 
   if (targetUser) {
     targetUser.externalWalletAddress = newAddress;
@@ -6696,7 +6821,7 @@ app.post("/api/wallet/external/pay-gas", requireAuth, (req, res) => {
     targetUser.lastActive = "Just now";
   }
 
-  const txHash = `0x${Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+  const txHash = `0x${secureRandomHex(32)}`;
 
   const gasRecord = {
     id: `gas-${Date.now()}-${String(chain).toLowerCase().replace(/[^a-z0-9]/g, "-")}`,
@@ -6738,7 +6863,7 @@ app.post("/api/wallet/external/pay-gas", requireAuth, (req, res) => {
         roiPercent: +((net / loan) * 100).toFixed(2),
         status: "CONFIRMED",
         blockNumber: (upstreamFeedTelemetry.liveChainProbes[cfg.chain]?.blockHeight || 20689900) + idx * TRADES_PER_CHAIN + slotIdx,
-        txHash: `0x${Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
+        txHash: `0x${secureRandomHex(32)}`,
         latencyMs: upstreamFeedTelemetry.liveChainProbes[cfg.chain]?.latencyMs || (10 + idx),
       };
     })
@@ -6897,10 +7022,10 @@ app.post("/api/wallet/external/withdraw", requireAuth, (req, res) => {
   const assetDecimals = payoutAsset === "BTC" ? 8 : payoutAsset === "BNB" ? 6 : 2;
   const grossAssetAmount = +(withdrawAmount / assetPriceUSD).toFixed(assetDecimals);
   const netReceivedAssetAmount = +(netReceivedUSDC / assetPriceUSD).toFixed(assetDecimals);
-  const txHash = `0x${Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+  const txHash = `0x${secureRandomHex(32)}`;
 
   const withdrawalRecord: WithdrawalRecord = {
-    id: `wd-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    id: `wd-${Date.now()}-${crypto.randomInt(100, 1000)}`,
     userId: targetUser ? targetUser.id : session.uid,
     userEmail: targetUser ? targetUser.email : session.email,
     recipientAddress: address,
@@ -7081,7 +7206,7 @@ app.post("/api/system/first-gas-paid", requireAuth, (_req, res) => {
 
 
 // API: AI Arbitrage Path & Risk Assessment via MEV-Aware AI Decision Engine [v5.0 · LIVE]
-app.post("/api/ai/analyze-arbitrage", async (req, res) => {
+app.post("/api/ai/analyze-arbitrage", requireAuth, async (req, res) => {
   const { opportunity, flashLoanAmount, strategyType, maxSlippage } = req.body;
 
   // Compute the deterministic MEV Decision Record as sovereign baseline
@@ -7255,7 +7380,7 @@ app.get("/api/ai/mev-records", (_req, res) => {
 });
 
 // API: Direct Evaluate via MEV Agent Pipeline
-app.post("/api/ai/mev-evaluate", (req, res) => {
+app.post("/api/ai/mev-evaluate", requireAuth, (req, res) => {
   const { opportunity, loanAmount, quoteAgeMs } = req.body;
   const decision = solveMevDecision(opportunity, loanAmount, quoteAgeMs);
   serverMevDecisionRecords.unshift(decision);
@@ -7479,7 +7604,7 @@ Provide a concise 2-sentence market regime assessment and trading policy advice.
 });
 
 // API: Interactive Smart AI Advisor Consultation
-app.post("/api/ai/consult-smart-advisor", async (req, res) => {
+app.post("/api/ai/consult-smart-advisor", requireAuth, async (req, res) => {
   const { query = "What is the smartest trade right now?" } = req.body;
 
   const ai = getGeminiClient();
@@ -7546,7 +7671,7 @@ Output JSON with keys:
 });
 
 // API: Auto-Tune & Optimize Parameters based on Market Intelligence
-app.post("/api/ai/auto-optimize-params", (req, res) => {
+app.post("/api/ai/auto-optimize-params", requireAuth, (req, res) => {
   const { currentConfig = {} } = req.body;
 
   const optimized = {
@@ -7635,7 +7760,7 @@ app.get("/api/security/threats", (_req, res) => {
 // API: Simulate Threat Infiltration & Real-Time Air-Gap Neutralization
 app.post("/api/security/simulate-threat", requireAdmin, (req, res) => {
   const { threatType } = req.body;
-  const id = `THR-${threatType || "INTRUSION"}-${Math.floor(1000 + Math.random() * 9000)}`;
+  const id = `THR-${threatType || "INTRUSION"}-${crypto.randomInt(1000, 10000)}`;
   const cellNum = quarantinedThreats.length + 1;
   const cellId = `CELL-AG-0${cellNum > 9 ? cellNum : "0" + cellNum}`;
 
@@ -7649,7 +7774,7 @@ app.post("/api/security/simulate-threat", requireAdmin, (req, res) => {
         type: "RAT",
         name: "Spectre-RAT Reverse Shell Infiltration Attempt",
         severity: "CRITICAL",
-        signature: `SHA256: ${Array.from({ length: 8 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}...[RAT_SOCKET_TRAP]`,
+        signature: `SHA256: ${secureRandomHex(4)}...[RAT_SOCKET_TRAP]`,
         quarantineCellId: cellId,
         quarantineStatus: "ISOLATED_IN_AIR_GAP",
         isolationLatencyMs: +(0.2 + Math.random() * 0.25).toFixed(2),
@@ -7666,7 +7791,7 @@ app.post("/api/security/simulate-threat", requireAdmin, (req, res) => {
         type: "TROJAN",
         name: "Zeus-V4 Memory Injection & Keystroke Scraper Trojan",
         severity: "HIGH",
-        signature: `SHA256: ${Array.from({ length: 8 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}...[MEM_INJECT_HOOK]`,
+        signature: `SHA256: ${secureRandomHex(4)}...[MEM_INJECT_HOOK]`,
         quarantineCellId: cellId,
         quarantineStatus: "DE_WEAPONIZED",
         isolationLatencyMs: +(0.18 + Math.random() * 0.2).toFixed(2),
@@ -7683,7 +7808,7 @@ app.post("/api/security/simulate-threat", requireAdmin, (req, res) => {
         type: "VIRUS",
         name: "Polymorphic Self-Replicating EVM Bytecode Worm",
         severity: "CRITICAL",
-        signature: `EVM: 0x60806040...WORM_MUTATION_SEED_${Math.floor(Math.random() * 9999)}`,
+        signature: `EVM: 0x60806040...WORM_MUTATION_SEED_${crypto.randomInt(1000, 10000)}`,
         quarantineCellId: cellId,
         quarantineStatus: "ISOLATED_IN_AIR_GAP",
         isolationLatencyMs: +(0.3 + Math.random() * 0.3).toFixed(2),
@@ -7701,7 +7826,7 @@ app.post("/api/security/simulate-threat", requireAdmin, (req, res) => {
         type: "BUG_EXPLOIT",
         name: "Arbitrary Flash Minting & Arithmetic Underflow Exploit",
         severity: "CRITICAL",
-        signature: `SOLIDITY: UNDERFLOW_VECT_0x${Math.floor(Math.random() * 10000).toString(16)}`,
+        signature: `SOLIDITY: UNDERFLOW_VECT_0x${secureRandomHex(2)}`,
         quarantineCellId: cellId,
         quarantineStatus: "DE_WEAPONIZED",
         isolationLatencyMs: +(0.25 + Math.random() * 0.2).toFixed(2),
@@ -7769,7 +7894,7 @@ app.post("/api/arbitrage/multi-chain-blitz", requireAuth, (req, res) => {
   }
   const totalLoanUSDC = Number(rawLoan) || (chains.length * TRADES_PER_CHAIN * 30000);
 
-  const executionId = `BLITZ-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+  const executionId = `BLITZ-${Date.now()}-${crypto.randomInt(1000, 10000)}`;
   const timestamp = "Just now";
 
   // Distribute flash loan borrowing simultaneously across multiple providers
@@ -7837,7 +7962,7 @@ app.post("/api/arbitrage/multi-chain-blitz", requireAuth, (req, res) => {
       gasAmount,
       gasUSD: Math.round(gasUSD * 100) / 100,
       status: "PAID_AND_CONFIRMED" as const,
-      txHash: `0x${Array.from({ length: 8 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}...${Array.from({ length: 4 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
+      txHash: `0x${secureRandomHex(4)}...${secureRandomHex(2)}`,
     };
   });
 
@@ -8594,8 +8719,8 @@ app.post("/api/trading/control", requireAuth, (req, res) => {
   });
 });
 
-// POST /api/trading/run-tests - Execute the comprehensive test suite
-app.post("/api/trading/run-tests", async (_req, res) => {
+// POST /api/trading/run-tests - Execute the comprehensive test suite (admin only)
+app.post("/api/trading/run-tests", requireAdmin, async (_req, res) => {
   try {
     const report = await runCompleteTestSuite();
     res.json({ success: true, report });
@@ -8605,7 +8730,7 @@ app.post("/api/trading/run-tests", async (_req, res) => {
 });
 
 // POST /api/trading/ai-analysis - Gemini AI deep route analysis
-app.post("/api/trading/ai-analysis", async (req, res) => {
+app.post("/api/trading/ai-analysis", requireAuth, async (req, res) => {
   try {
     const { opportunity } = req.body;
     const analysis = await aiStrategyService.performDeepAIAnalysis(opportunity);
@@ -8889,18 +9014,34 @@ async function probeChainRpc(chain: string, rpcUrl: string, isSolana = false) {
 async function runMultiChainRpcProbeCycle() {
   if (!upstreamFeedTelemetry.enabled || isShuttingDown) return;
   const targets = [
-    { chain: "Ethereum", url: process.env.MAINNET_RPC_ETHEREUM || "https://ethereum-rpc.publicnode.com", solana: false },
-    { chain: "Arbitrum One", url: process.env.MAINNET_RPC_ARBITRUM || "https://arb1.arbitrum.io/rpc", solana: false },
-    { chain: "Optimism", url: process.env.MAINNET_RPC_OPTIMISM || "https://mainnet.optimism.io", solana: false },
-    { chain: "Polygon PoS", url: process.env.MAINNET_RPC_POLYGON || "https://polygon-bor-rpc.publicnode.com", solana: false },
-    { chain: "Base", url: process.env.MAINNET_RPC_BASE || "https://mainnet.base.org", solana: false },
-    { chain: "Avalanche C-Chain", url: process.env.MAINNET_RPC_AVALANCHE || "https://api.avax.network/ext/bc/C/rpc", solana: false },
-    { chain: "Solana", url: process.env.MAINNET_RPC_SOLANA || "https://api.mainnet-beta.solana.com", solana: true },
-    { chain: "BNB Smart Chain", url: process.env.MAINNET_RPC_BNB || "https://bsc-dataseed.binance.org", solana: false },
-    { chain: "zkSync Era", url: process.env.MAINNET_RPC_ZKSYNC || "https://mainnet.era.zksync.io", solana: false },
-    { chain: "Linea", url: process.env.MAINNET_RPC_LINEA || "https://rpc.linea.build", solana: false },
+    { chain: "Ethereum", url: process.env.MAINNET_RPC_ETHEREUM || "https://ethereum-rpc.publicnode.com", wss: process.env.MAINNET_WSS_ETHEREUM || "wss://ethereum-rpc.publicnode.com", solana: false },
+    { chain: "Arbitrum One", url: process.env.MAINNET_RPC_ARBITRUM || "https://arbitrum-one-rpc.publicnode.com", wss: process.env.MAINNET_WSS_ARBITRUM || "wss://arbitrum-one-rpc.publicnode.com", solana: false },
+    { chain: "Optimism", url: process.env.MAINNET_RPC_OPTIMISM || "https://optimism-rpc.publicnode.com", wss: process.env.MAINNET_WSS_OPTIMISM || "wss://optimism-rpc.publicnode.com", solana: false },
+    { chain: "Polygon PoS", url: process.env.MAINNET_RPC_POLYGON || "https://polygon-bor-rpc.publicnode.com", wss: process.env.MAINNET_WSS_POLYGON || "wss://polygon-bor-rpc.publicnode.com", solana: false },
+    { chain: "Base", url: process.env.MAINNET_RPC_BASE || "https://base-rpc.publicnode.com", wss: process.env.MAINNET_WSS_BASE || "wss://base-rpc.publicnode.com", solana: false },
+    { chain: "Avalanche C-Chain", url: process.env.MAINNET_RPC_AVALANCHE || "https://avalanche-c-chain-rpc.publicnode.com", wss: process.env.MAINNET_WSS_AVALANCHE || "wss://avalanche-c-chain-rpc.publicnode.com", solana: false },
+    { chain: "Solana", url: process.env.MAINNET_RPC_SOLANA || "https://api.mainnet-beta.solana.com", wss: process.env.MAINNET_WSS_SOLANA || "wss://api.mainnet-beta.solana.com", solana: true },
+    { chain: "BNB Smart Chain", url: process.env.MAINNET_RPC_BNB || "https://bsc-rpc.publicnode.com", wss: process.env.MAINNET_WSS_BNB || "wss://bsc-rpc.publicnode.com", solana: false },
+    { chain: "zkSync Era", url: process.env.MAINNET_RPC_ZKSYNC || "https://mainnet.era.zksync.io", wss: process.env.MAINNET_WSS_ZKSYNC || "wss://mainnet.era.zksync.io/ws", solana: false },
+    { chain: "Linea", url: process.env.MAINNET_RPC_LINEA || "https://linea-rpc.publicnode.com", wss: process.env.MAINNET_WSS_LINEA || "wss://linea-rpc.publicnode.com", solana: false },
   ];
-  await Promise.allSettled(targets.map((t) => probeChainRpc(t.chain, t.url, t.solana)));
+  for (let i = 0; i < targets.length; i += 4) {
+    const chunk = targets.slice(i, i + 4);
+    await Promise.allSettled([
+      ...chunk.map((t) => probeChainRpc(t.chain, t.url, t.solana)),
+      ...chunk.map(async (t) => {
+        const res = await probeWssLive(t.wss, !t.solana, 6000);
+        const existing = upstreamFeedTelemetry.liveChainWssProbes[t.chain];
+        upstreamFeedTelemetry.liveChainWssProbes[t.chain] = {
+          wssConnected: res.reachable || Boolean(existing?.wssConnected && !res.error),
+          wssLatencyMs: res.reachable ? res.latencyMs : existing?.wssLatencyMs || res.latencyMs,
+          endpointMasked: t.wss.replace(/\?.*$/, "?***"),
+          lastCheckedAt: new Date().toISOString(),
+          error: res.error,
+        };
+      }),
+    ]);
+  }
   upstreamFeedTelemetry.lastProbeTimestamp = new Date().toISOString();
 
   const probeMap: Record<string, { latencyMs?: number; gasCostUSD?: number }> = {};
@@ -8976,8 +9117,23 @@ async function startServer() {
     process.exit(1);
   });
 
-  // Initialize native WebSocket Server on /ws/live-feed with payload limit & heartbeat reaper
-  const wss = new WebSocketServer({ server, path: "/ws/live-feed", maxPayload: 64 * 1024 });
+  // Initialize native WebSocket Server on /ws/live-feed with payload limit, origin validation & heartbeat reaper
+  const wss = new WebSocketServer({
+    server,
+    path: "/ws/live-feed",
+    maxPayload: 64 * 1024,
+    verifyClient: (info, callback) => {
+      const origin = info.origin;
+      if (!origin) {
+        return callback(true);
+      }
+      const allowed = isOriginAllowedForHeaders(origin, info.req.headers);
+      if (!allowed) {
+        return callback(false, 403, "WebSocket origin not permitted");
+      }
+      return callback(true);
+    },
+  });
   activeWss = wss;
 
   wss.on("error", (err) => {

@@ -930,7 +930,7 @@ export class DecisionEngine {
 
     const dummyToken = `0x${(opportunity.pair || "ETH").slice(0, 3).padEnd(40, "0")}`;
     const dummyPool = `0xpool${(opportunity.buyExchange || "dex").slice(0, 6).padEnd(36, "0")}`;
-    const dummyRouter = "0xA7308291f582eA1844B4D917823901428984E1";
+    const dummyRouter = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45";
     const threatScan: ThreatScanResult = strategyEngine.scanOnChainThreats(dummyToken, dummyPool, dummyRouter, chain);
 
     const safeModeState = strategyEngine.getSafeModeState();

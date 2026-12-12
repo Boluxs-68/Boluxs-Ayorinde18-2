@@ -8,7 +8,9 @@ entrypoint: node server.ts
 
 env_variables:
   NODE_ENV: "production"
+  # App Engine Standard routes traffic on PORT=8080 (Cloud Run / Dockerfile use PORT=3000)
   PORT: "8080"
+  HOST: "0.0.0.0"
   STATE_DATA_DIR: "/app/data"
   EXECUTION_MODE: "MAINNET_GUARDED"
   GCP_PROJECT_ID: "argon-respect-rq6d2"

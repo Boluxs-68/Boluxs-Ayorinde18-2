@@ -5,7 +5,7 @@
       "description": "Institutional or retail trader account profile, capital allocations, and external wallet connections",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "maxLength": 150 },
         "email": { "type": "string", "maxLength": 120 },
         "role": { "type": "string", "enum": ["admin", "institutional", "retail"] },
@@ -21,10 +21,11 @@
         "gasBalanceUSD": { "type": "number" },
         "withdrawnProfitUSDC": { "type": "number" },
         "tradeCount": { "type": "number" },
-        "riskTolerance": { "type": "string", "maxLength": 50 },
+        "riskTolerance": { "type": "string", "enum": ["conservative", "moderate", "aggressive"] },
         "phoneNumber": { "type": "string", "maxLength": 50 },
         "authProvider": { "type": "string", "maxLength": 50 },
-        "firebaseUid": { "type": "string", "maxLength": 128 },
+        "firebaseUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "photoURL": { "type": "string", "maxLength": 500 },
         "autoGasDeductionEnabled": { "type": "boolean" },
         "continuous247Active": { "type": "boolean" },
         "createdAt": { "type": "string", "maxLength": 100 },
@@ -38,8 +39,9 @@
       "description": "Connected external non-custodial Web3 wallet, browser extension, mobile wallet, hardware key, or enclave keypair",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
-        "userId": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "userEmail": { "type": "string", "maxLength": 120 },
         "address": { "type": "string", "maxLength": 128 },
         "provider": { "type": "string", "maxLength": 100 },
@@ -51,9 +53,11 @@
         "connected": { "type": "boolean" },
         "walletCategory": { "type": "string", "maxLength": 50 },
         "isEnclaveGenerated": { "type": "boolean" },
+        "hardwareDetails": { "type": "object" },
         "androidAppName": { "type": "string", "maxLength": 100 },
         "lastSyncTimestamp": { "type": "string", "maxLength": 100 },
-        "createdAt": { "type": "string", "maxLength": 100 }
+        "createdAt": { "type": "string", "maxLength": 100 },
+        "updatedAt": { "type": "string", "maxLength": 100 }
       },
       "required": ["address", "provider", "chain", "connected"]
     },
@@ -62,7 +66,8 @@
       "description": "Live flash-loan executed trade on mainnet with profit metrics and post-quantum proof",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "txHash": { "type": "string", "maxLength": 128 },
         "blockNumber": { "type": "number" },
         "timestamp": { "type": "string", "maxLength": 100 },
@@ -80,8 +85,15 @@
         "executionLatencyMs": { "type": "number" },
         "mevProtection": { "type": "string", "maxLength": 100 },
         "pqcSignature": { "type": "string", "maxLength": 256 },
-        "status": { "type": "string", "maxLength": 50 },
+        "status": { "type": "string", "enum": ["CONFIRMED", "SIMULATING", "REVERT_AVOIDED"] },
         "routeSummary": { "type": "string", "maxLength": 300 },
+        "executionNode": { "type": "string", "maxLength": 100 },
+        "executedAt": { "type": "string", "maxLength": 100 },
+        "zkProofId": { "type": "string", "maxLength": 128 },
+        "zkSolvencyProofHash": { "type": "string", "maxLength": 128 },
+        "zkVerified": { "type": "boolean" },
+        "zkVerifierContract": { "type": "string", "maxLength": 128 },
+        "zkMerkleRoot": { "type": "string", "maxLength": 128 },
         "syncedAt": { "type": "string", "maxLength": 100 }
       },
       "required": ["id", "chain", "pair", "flashLoanAmount", "netProfitUSDC"]
@@ -91,12 +103,12 @@
       "description": "Real-time cross-DEX arbitrage opportunity detected by mempool monitors",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "timestamp": { "type": "string", "maxLength": 100 },
         "strategy": { "type": "string", "maxLength": 50 },
-        "chain": { "type": "string", "maxLength": 50 },
-        "targetChain": { "type": "string", "maxLength": 50 },
-        "pair": { "type": "string", "maxLength": 50 },
+        "chain": { "type": "string", "maxLength": 60 },
+        "targetChain": { "type": "string", "maxLength": 60 },
+        "pair": { "type": "string", "maxLength": 60 },
         "buyExchange": { "type": "string", "maxLength": 80 },
         "sellExchange": { "type": "string", "maxLength": 80 },
         "buyPrice": { "type": "number" },
@@ -118,7 +130,8 @@
       "description": "Gas fee deduction and protocol gas station allocation event",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "walletAddress": { "type": "string", "maxLength": 128 },
         "chain": { "type": "string", "maxLength": 60 },
         "gasCostUSD": { "type": "number" },
@@ -170,7 +183,8 @@
         "totalSavedFromAttacksUSD": { "type": "number" },
         "lastSweptAt": { "type": "string", "maxLength": 100 },
         "lastProtectedSweepTimestamp": { "type": "string", "maxLength": 100 },
-        "vaultStatus": { "type": "string", "maxLength": 50 },
+        "vaultStatus": { "type": "string", "enum": ["ARMED_SECURE", "COLD_ENCLAVE_LOCKED"] },
+        "securityLayers": { "type": "object" },
         "updatedAt": { "type": "string", "maxLength": 100 }
       },
       "required": ["totalProtectedProfitsUSDC", "vaultStatus"]
@@ -180,12 +194,13 @@
       "description": "Blocked adversarial mempool attack, sandwich attempt, or unauthorized drain exploit",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "timestamp": { "type": "string", "maxLength": 100 },
         "attackerType": { "type": "string", "maxLength": 100 },
         "vectorBlocked": { "type": "string", "maxLength": 150 },
         "attemptedDrainUSD": { "type": "number" },
-        "mitigationApplied": { "type": "string", "maxLength": 150 },
+        "mitigationApplied": { "type": "string", "maxLength": 200 },
         "threatActor": { "type": "string", "maxLength": 128 },
         "recordedAt": { "type": "string", "maxLength": 100 }
       },
@@ -196,8 +211,9 @@
       "description": "Protected profit withdrawal to external verified cold or Web3 wallet in USDT, USDC, BTC, or BNB",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
-        "userId": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "userEmail": { "type": "string", "maxLength": 120 },
         "recipientAddress": { "type": "string", "maxLength": 128 },
         "chain": { "type": "string", "maxLength": 60 },
@@ -210,7 +226,7 @@
         "netReceivedAssetAmount": { "type": "number" },
         "txHash": { "type": "string", "maxLength": 128 },
         "timestamp": { "type": "string", "maxLength": 100 },
-        "status": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["CONFIRMED", "PROCESSING"] },
         "pqcSignature": { "type": "string", "maxLength": 256 },
         "recordedAt": { "type": "string", "maxLength": 100 }
       },
@@ -221,8 +237,8 @@
       "description": "Cross-chain gas reduction parameters, L2 diversion, calldata compression, and cumulative savings telemetry",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
-        "optimizationMode": { "type": "string", "maxLength": 40 },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "optimizationMode": { "type": "string", "enum": ["ultra_saver", "balanced", "aggressive_mev"] },
         "maxGasPriceGwei": { "type": "number" },
         "maxGasCostUSDPerTrade": { "type": "number" },
         "autoL2DivertOnSpike": { "type": "boolean" },
@@ -234,14 +250,16 @@
         "totalGasSpentUSD": { "type": "number" },
         "savingsPercentage": { "type": "number" },
         "updatedAt": { "type": "string", "maxLength": 100 }
-      }
+      },
+      "required": ["optimizationMode", "maxGasPriceGwei"]
     },
     "Decision": {
       "title": "Decision",
       "description": "MEV-aware AI and algorithmic trade execution decision record",
       "type": "object",
       "properties": {
-        "decision_id": { "type": "string", "maxLength": 128 },
+        "decision_id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "chain": { "type": "string", "maxLength": 60 },
         "action": { "type": "string", "enum": ["EXECUTE", "ABORT"] },
         "net_profit_usd": { "type": "number" },
@@ -257,10 +275,11 @@
       "description": "Threat intelligence sanctions and malicious contract blacklist item",
       "type": "object",
       "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "target": { "type": "string", "maxLength": 128 },
-        "target_type": { "type": "string", "enum": ["ADDRESS", "TOKEN", "POOL", "BUILDER"] },
+        "target_type": { "type": "string", "enum": ["ADDRESS", "TOKEN", "POOL", "BUILDER", "ROUTER", "SPENDER"] },
         "reason": { "type": "string", "maxLength": 200 },
-        "status": { "type": "string", "enum": ["ACTIVE_BLOCK", "SHADOW_MONITOR", "ADMIN_CLEARED"] },
+        "status": { "type": "string", "enum": ["ACTIVE_BLOCK", "ACTIVE_QUARANTINE", "SHADOW_MONITOR", "ADMIN_CLEARED"] },
         "added_at": { "type": "string", "maxLength": 100 }
       },
       "required": ["target", "target_type", "reason"]
@@ -270,19 +289,69 @@
       "description": "Execution worker node integrity status and file integrity monitor hash",
       "type": "object",
       "properties": {
-        "node_id": { "type": "string", "maxLength": 128 },
+        "node_id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "chain": { "type": "string", "maxLength": 60 },
         "status": { "type": "string", "enum": ["HEALTHY", "DEGRADED", "COMPROMISED", "OFFLINE"] },
         "last_heartbeat": { "type": "string", "maxLength": 100 }
       },
       "required": ["node_id", "status"]
     },
+    "Honeytoken": {
+      "title": "Honeytoken",
+      "description": "Decoy security tripwire record for intrusion detection",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "type": { "type": "string", "enum": ["DECOY_WALLET_KEY", "DECOY_API_KEY", "DECOY_ADMIN_CREDENTIAL"] },
+        "status": { "type": "string", "enum": ["ARMED_MONITORED", "TRIGGERED", "PURGED", "TRIPPED_COMPROMISE"] },
+        "location": { "type": "string", "maxLength": 150 },
+        "tripwireActive": { "type": "boolean" },
+        "lastPing": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["id", "name", "type", "status"]
+    },
+    "SafeModeState": {
+      "title": "SafeModeState",
+      "description": "Emergency governance circuit-breaker and signing-halt state",
+      "type": "object",
+      "properties": {
+        "isSafeModeActive": { "type": "boolean" },
+        "engagedAt": { "type": "string", "maxLength": 100 },
+        "triggerSignal": { "type": "string", "maxLength": 200 },
+        "triggerScope": { "type": "string", "maxLength": 120 },
+        "controlPlaneReadOnly": { "type": "boolean" },
+        "allSigningHalted": { "type": "boolean" },
+        "pendingBundlesCancelled": { "type": "boolean" },
+        "adminPaged": { "type": "boolean" },
+        "exitSignoffRequired": { "type": "boolean" },
+        "incidentLog": { "type": "array", "description": "Bounded audit entries for safe mode transitions" },
+        "updatedAt": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["isSafeModeActive", "controlPlaneReadOnly", "allSigningHalted"]
+    },
+    "TelemetryRecord": {
+      "title": "TelemetryRecord",
+      "description": "Per-chain coordinator and execution telemetry snapshot",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chain": { "type": "string", "maxLength": 60 },
+        "latencyMs": { "type": "number" },
+        "blockHeight": { "type": "number" },
+        "gasPriceGwei": { "type": "number" },
+        "status": { "type": "string", "maxLength": 40 },
+        "timestamp": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["id", "chain", "status"]
+    },
     "BudgetAlert": {
       "title": "BudgetAlert",
       "description": "Google Cloud budget consumption alert event triggered by Firebase Cloud Function when daily spend exceeds 80% threshold",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "costAmount": { "type": "number" },
         "budgetAmount": { "type": "number" },
         "consumptionPercent": { "type": "number" },
@@ -294,7 +363,9 @@
         "notifiedAdminEmail": { "type": "string", "maxLength": 120 },
         "acknowledged": { "type": "boolean" },
         "timestamp": { "type": "string", "maxLength": 100 },
-        "recommendation": { "type": "string", "maxLength": 300 }
+        "recommendation": { "type": "string", "maxLength": 300 },
+        "sourceFunction": { "type": "string", "maxLength": 120 },
+        "recordedAt": { "type": "string", "maxLength": 100 }
       },
       "required": ["costAmount", "budgetAmount", "consumptionPercent", "severity"]
     },
@@ -303,7 +374,7 @@
       "description": "Immutable circuit breaker activation/disengagement audit event",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "timestamp": { "type": "string", "maxLength": 100 },
         "status": { "type": "string", "enum": ["ACTIVATED", "DISENGAGED"] },
         "triggeredBy": { "type": "string", "maxLength": 120 },
@@ -368,6 +439,18 @@
     "/runtime_nodes/{nodeId}": {
       "schema": "RuntimeNode",
       "description": "Execution node integrity and FIM state"
+    },
+    "/honeytokens/{tokenId}": {
+      "schema": "Honeytoken",
+      "description": "Decoy tripwire honeytoken monitors"
+    },
+    "/safe_mode_state/{docId}": {
+      "schema": "SafeModeState",
+      "description": "Emergency circuit breaker safe mode governance state"
+    },
+    "/telemetry/{telemetryId}": {
+      "schema": "TelemetryRecord",
+      "description": "Coordinator and per-chain telemetry feeds"
     },
     "/budgetAlerts/{alertId}": {
       "schema": "BudgetAlert",

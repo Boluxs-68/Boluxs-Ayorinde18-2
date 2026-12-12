@@ -22,16 +22,45 @@ interface IAaveV3Pool {
 
 /**
  * @title AaveV3Adapter
- * @notice Adapter wrapping Aave v3 flashLoanSimple with standard interface.
+ * @notice Hardened adapter wrapping Aave v3 flashLoanSimple with router access control & pause guard.
  * Typical fee: 5 bps (0.05%).
  */
 contract AaveV3Adapter is IFlashLoanProviderAdapter {
     address public immutable aavePool;
+    address public owner;
+    bool public paused;
+    mapping(address => bool) public authorizedRouters;
     string public constant overrideName = "Aave v3 Pool";
 
+    event AuthorizedRouterUpdated(address indexed router, bool authorized);
+    event AdapterPauseToggled(bool paused);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "UNAUTHORIZED");
+        _;
+    }
+
+    modifier onlyAuthorizedRouter() {
+        require(authorizedRouters[msg.sender] || msg.sender == owner, "UNAUTHORIZED_ROUTER");
+        _;
+    }
+
     constructor(address _aavePool) {
-        require(_aavePool != address(0), "Invalid pool");
+        require(_aavePool != address(0) && _aavePool.code.length > 0, "Invalid pool");
         aavePool = _aavePool;
+        owner = msg.sender;
+        authorizedRouters[msg.sender] = true;
+    }
+
+    function setAuthorizedRouter(address router, bool authorized) external onlyOwner {
+        require(router != address(0), "Invalid router");
+        authorizedRouters[router] = authorized;
+        emit AuthorizedRouterUpdated(router, authorized);
+    }
+
+    function setPaused(bool _paused) external onlyOwner {
+        paused = _paused;
+        emit AdapterPauseToggled(_paused);
     }
 
     function getProviderInfo() external view override returns (ProviderInfo memory) {
@@ -40,17 +69,21 @@ contract AaveV3Adapter is IFlashLoanProviderAdapter {
             providerType: ProviderType.AAVE_V3,
             poolAddress: aavePool,
             feeBps: 5, // 0.05%
-            isActive: true,
-            maxAvailableLiquidity: 1000000000 * 1e6 // Up to $1B USDC
+            isActive: !paused,
+            maxAvailableLiquidity: 1000000000 * 1e6
         });
     }
 
-    function flashFee(address /* token */, uint256 amount) public pure override returns (uint256) {
-        // Aave v3 standard fee is 0.05% (5 bps)
-        return (amount * 5) / 10000;
+    function flashFee(address /* token */, uint256 amount) public view override returns (uint256) {
+        try IAaveV3Pool(aavePool).FLASHLOAN_PREMIUM_TOTAL() returns (uint128 bps) {
+            return (amount * uint256(bps)) / 10000;
+        } catch {
+            return (amount * 5) / 10000;
+        }
     }
 
     function maxFlashLoan(address token) external view override returns (uint256) {
+        if (paused || token == address(0)) return 0;
         return IERC20(token).balanceOf(aavePool);
     }
 
@@ -59,7 +92,11 @@ contract AaveV3Adapter is IFlashLoanProviderAdapter {
         address token,
         uint256 amount,
         bytes calldata params
-    ) external override returns (bool) {
+    ) external override onlyAuthorizedRouter returns (bool) {
+        require(!paused, "ADAPTER_PAUSED");
+        require(receiver != address(0) && receiver.code.length > 0, "Invalid receiver");
+        require(token != address(0), "Invalid token");
+        require(amount > 0, "Invalid amount");
         IAaveV3Pool(aavePool).flashLoanSimple(receiver, token, amount, params, 0);
         return true;
     }

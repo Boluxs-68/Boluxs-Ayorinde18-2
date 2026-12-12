@@ -58,11 +58,11 @@ export const VERIFIED_MAINNET_CONTRACTS: Record<string, VerifiedProtocolContract
     {
       protocol: "Balancer v2 Vault",
       chain: "Ethereum",
-      address: "0xBA12222222228d8Ba53595772404624cf9cc2de4",
+      address: "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
       type: "FLASH_LOAN_POOL",
       flashLoanFeeBps: 0, // Zero fee flash loans for all ERC20s in Balancer pools
       maxCapacityUSD: 280000000,
-      explorerUrl: "https://etherscan.io/address/0xBA12222222228d8Ba53595772404624cf9cc2de4",
+      explorerUrl: "https://etherscan.io/address/0xBA12222222228d8Ba445958a75a0704d566BF2C8",
     },
     {
       protocol: "Aave v3 Pool",
@@ -96,11 +96,11 @@ export const VERIFIED_MAINNET_CONTRACTS: Record<string, VerifiedProtocolContract
     {
       protocol: "Balancer v2 Arbitrum",
       chain: "Arbitrum One",
-      address: "0xBA12222222228d8Ba53595772404624cf9cc2de4",
+      address: "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
       type: "FLASH_LOAN_POOL",
       flashLoanFeeBps: 0,
       maxCapacityUSD: 110000000,
-      explorerUrl: "https://arbiscan.io/address/0xBA12222222228d8Ba53595772404624cf9cc2de4",
+      explorerUrl: "https://arbiscan.io/address/0xBA12222222228d8Ba445958a75a0704d566BF2C8",
     },
     {
       protocol: "Camelot DEX Router",
@@ -125,22 +125,22 @@ export const VERIFIED_MAINNET_CONTRACTS: Record<string, VerifiedProtocolContract
     {
       protocol: "Aerodrome Router",
       chain: "Base",
-      address: "0xcF77a3Ba9A5CA399B7c97c749566343833341fdC",
+      address: "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43",
       type: "DEX_ROUTER",
       flashLoanFeeBps: 0,
       maxCapacityUSD: 310000000,
-      explorerUrl: "https://basescan.org/address/0xcF77a3Ba9A5CA399B7c97c749566343833341fdC",
+      explorerUrl: "https://basescan.org/address/0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43",
     },
   ],
   "Polygon PoS": [
     {
       protocol: "Balancer v2 Polygon",
       chain: "Polygon PoS",
-      address: "0xBA12222222228d8Ba53595772404624cf9cc2de4",
+      address: "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
       type: "FLASH_LOAN_POOL",
       flashLoanFeeBps: 0,
       maxCapacityUSD: 95000000,
-      explorerUrl: "https://polygonscan.com/address/0xBA12222222228d8Ba53595772404624cf9cc2de4",
+      explorerUrl: "https://polygonscan.com/address/0xBA12222222228d8Ba445958a75a0704d566BF2C8",
     },
     {
       protocol: "QuickSwap v3 Router",
@@ -262,7 +262,7 @@ export const CHAIN_HEX_IDS: Record<string, { chainId: string; chainName: string;
   Ethereum: {
     chainId: "0x1",
     chainName: "Ethereum Mainnet",
-    rpcUrls: ["https://cloudflare-eth.com"],
+    rpcUrls: ["https://ethereum-rpc.publicnode.com"],
     nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
   },
   "Arbitrum One": {
@@ -286,13 +286,13 @@ export const CHAIN_HEX_IDS: Record<string, { chainId: string; chainName: string;
   "Polygon PoS": {
     chainId: "0x89", // 137
     chainName: "Polygon Mainnet",
-    rpcUrls: ["https://polygon-rpc.com"],
+    rpcUrls: ["https://polygon-bor-rpc.publicnode.com"],
     nativeCurrency: { name: "POL", symbol: "POL", decimals: 18 },
   },
   "BNB Smart Chain": {
     chainId: "0x38", // 56
     chainName: "BNB Smart Chain Mainnet",
-    rpcUrls: ["https://binance.llamarpc.com"],
+    rpcUrls: ["https://bsc-dataseed.binance.org"],
     nativeCurrency: { name: "BNB", symbol: "BNB", decimals: 18 },
   },
   "Avalanche C-Chain": {

@@ -3,20 +3,42 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // =========================================================================
-    // PILLAR 1 & 2: MASTER GATE & CANONICAL VALIDATION HELPERS
+    // PILLAR 1: GLOBAL DEFAULT-DENY CATCH-ALL
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // PILLAR 2 & 3: MASTER GATE, VERIFIED IDENTITY & VALIDATION HELPERS
     // =========================================================================
 
     function isSignedIn() {
       return request.auth != null;
     }
 
-    function isAdmin() {
+    // Require verified email or verified phone identity for client write operations
+    function isVerifiedAccount() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        ("phone_number" in request.auth.token && request.auth.token.phone_number != null)
+      );
+    }
+
+    // Zero-cost deterministic admin check safe for list rules (zero get()/exists() calls)
+    function isBootstrappedAdmin() {
       return isSignedIn() && (
         request.auth.uid == "4q0vRfk3c7OKBsfxl7rOGmDRkgW2" ||
-        (request.auth.token.email_verified == true && request.auth.token.email == "ayorinde18@gmail.com") ||
-        request.auth.token.admin == true ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "admin")
+        (request.auth.token.email_verified == true && request.auth.token.email == "ayorinde18@gmail.com")
+      );
+    }
+
+    // Full RBAC admin check for single-document reads and all writes (no custom token claims)
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedAccount() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "admin"
       );
     }
 
@@ -24,12 +46,18 @@ service cloud.firestore {
       return isSignedIn() && (
         request.auth.uid == userId ||
         (resource != null && resource.data != null && ("firebaseUid" in resource.data) && resource.data.firebaseUid == request.auth.uid) ||
-        (request.auth.token.email_verified == true && request.auth.token.email != null && resource != null && resource.data != null && ("email" in resource.data) && request.auth.token.email == resource.data.email)
+        (resource != null && resource.data != null && ("ownerUid" in resource.data) && resource.data.ownerUid == request.auth.uid) ||
+        (request.auth.token.email_verified == true && request.auth.token.email != null &&
+         resource != null && resource.data != null && ("email" in resource.data) && request.auth.token.email == resource.data.email)
       );
     }
 
     function isValidId(id) {
-      return id is string && id.size() > 0 && id.size() <= 128;
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTimestampOrString(val) {
+      return val is timestamp || (val is string && val.size() <= 100);
     }
 
     function incoming() {
@@ -41,264 +69,741 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // PILLAR 4 & 5: SCHEMA & INVARIANT VALIDATORS
+    // PILLAR 4 & 5: ENTITY VALIDATION BLUEPRINTS (ANTI-UPDATE-GAP & KEY ALLOWLISTS)
     // =========================================================================
 
     function isValidUser(userId) {
-      return (!("id" in incoming()) || incoming().id == userId || (userId == "ayorinde18" && incoming().id == "4q0vRfk3c7OKBsfxl7rOGmDRkgW2")) &&
+      return incoming().keys().hasOnly([
+          "id", "name", "email", "role", "status", "walletAddress",
+          "externalWalletAddress", "externalWalletProvider", "externalWalletBalanceUSDC",
+          "externalWalletCategory", "externalHardwareBrand", "allocatedCapital",
+          "totalProfitUSDC", "gasBalanceUSD", "withdrawnProfitUSDC", "tradeCount",
+          "riskTolerance", "phoneNumber", "authProvider", "firebaseUid", "photoURL",
+          "autoGasDeductionEnabled", "continuous247Active", "createdAt", "lastActive", "updatedAt"
+        ]) &&
+        (!("id" in incoming()) || (isValidId(incoming().id) && (incoming().id == userId || (userId == "ayorinde18" && incoming().id == "4q0vRfk3c7OKBsfxl7rOGmDRkgW2")))) &&
         (!("name" in incoming()) || (incoming().name is string && incoming().name.size() > 0 && incoming().name.size() <= 150)) &&
         (!("email" in incoming()) || (incoming().email is string && incoming().email.size() > 0 && incoming().email.size() <= 120)) &&
         (!("role" in incoming()) || incoming().role in ["admin", "institutional", "retail"]) &&
-        (!("walletAddress" in incoming()) || (incoming().walletAddress is string && incoming().walletAddress.size() > 0 && incoming().walletAddress.size() <= 128)) &&
         (!("status" in incoming()) || incoming().status in ["approved", "pending", "suspended"]) &&
-        (!("allocatedCapital" in incoming()) || incoming().allocatedCapital is number) &&
-        (!("totalProfitUSDC" in incoming()) || incoming().totalProfitUSDC is number) &&
+        (!("walletAddress" in incoming()) || (incoming().walletAddress is string && incoming().walletAddress.size() > 0 && incoming().walletAddress.size() <= 128)) &&
         (!("externalWalletAddress" in incoming()) || (incoming().externalWalletAddress is string && incoming().externalWalletAddress.size() <= 128)) &&
+        (!("externalWalletProvider" in incoming()) || (incoming().externalWalletProvider is string && incoming().externalWalletProvider.size() <= 100)) &&
+        (!("externalWalletBalanceUSDC" in incoming()) || (incoming().externalWalletBalanceUSDC is number && incoming().externalWalletBalanceUSDC >= 0)) &&
+        (!("externalWalletCategory" in incoming()) || (incoming().externalWalletCategory is string && incoming().externalWalletCategory.size() <= 50)) &&
+        (!("externalHardwareBrand" in incoming()) || (incoming().externalHardwareBrand is string && incoming().externalHardwareBrand.size() <= 50)) &&
+        (!("allocatedCapital" in incoming()) || (incoming().allocatedCapital is number && incoming().allocatedCapital >= 0)) &&
+        (!("totalProfitUSDC" in incoming()) || (incoming().totalProfitUSDC is number && incoming().totalProfitUSDC >= 0)) &&
+        (!("gasBalanceUSD" in incoming()) || (incoming().gasBalanceUSD is number && incoming().gasBalanceUSD >= 0)) &&
+        (!("withdrawnProfitUSDC" in incoming()) || (incoming().withdrawnProfitUSDC is number && incoming().withdrawnProfitUSDC >= 0)) &&
+        (!("tradeCount" in incoming()) || (incoming().tradeCount is number && incoming().tradeCount >= 0)) &&
+        (!("riskTolerance" in incoming()) || incoming().riskTolerance in ["conservative", "moderate", "aggressive"]) &&
         (!("phoneNumber" in incoming()) || (incoming().phoneNumber is string && incoming().phoneNumber.size() <= 50)) &&
         (!("authProvider" in incoming()) || (incoming().authProvider is string && incoming().authProvider.size() <= 50)) &&
-        (!("firebaseUid" in incoming()) || (incoming().firebaseUid is string && incoming().firebaseUid.size() <= 128));
+        (!("firebaseUid" in incoming()) || isValidId(incoming().firebaseUid)) &&
+        (!("photoURL" in incoming()) || (incoming().photoURL is string && incoming().photoURL.size() <= 500)) &&
+        (!("autoGasDeductionEnabled" in incoming()) || incoming().autoGasDeductionEnabled is bool) &&
+        (!("continuous247Active" in incoming()) || incoming().continuous247Active is bool) &&
+        (!("createdAt" in incoming()) || isValidTimestampOrString(incoming().createdAt)) &&
+        (!("lastActive" in incoming()) || isValidTimestampOrString(incoming().lastActive)) &&
+        (!("updatedAt" in incoming()) || isValidTimestampOrString(incoming().updatedAt));
+    }
+
+    function hasRequiredUserKeys() {
+      return incoming().keys().hasAll(["id", "name", "email", "role", "walletAddress"]);
     }
 
     function isValidExternalWallet(walletId) {
       return isValidId(walletId) &&
+        incoming().keys().hasOnly([
+          "id", "userId", "ownerUid", "userEmail", "address", "provider", "chain",
+          "chainId", "balanceUSDC", "nativeBalance", "nativeToken", "connected",
+          "walletCategory", "isEnclaveGenerated", "hardwareDetails", "androidAppName",
+          "lastSyncTimestamp", "createdAt", "updatedAt"
+        ]) &&
+        (!("id" in incoming()) || incoming().id == walletId) &&
+        (!("userId" in incoming()) || isValidId(incoming().userId)) &&
+        (!("ownerUid" in incoming()) || isValidId(incoming().ownerUid)) &&
+        (!("userEmail" in incoming()) || (incoming().userEmail is string && incoming().userEmail.size() <= 120)) &&
         (!("address" in incoming()) || (incoming().address is string && incoming().address.size() > 0 && incoming().address.size() <= 128)) &&
         (!("provider" in incoming()) || (incoming().provider is string && incoming().provider.size() > 0 && incoming().provider.size() <= 100)) &&
         (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60)) &&
+        (!("chainId" in incoming()) || incoming().chainId is number) &&
+        (!("balanceUSDC" in incoming()) || (incoming().balanceUSDC is number && incoming().balanceUSDC >= 0)) &&
+        (!("nativeBalance" in incoming()) || (incoming().nativeBalance is number && incoming().nativeBalance >= 0)) &&
+        (!("nativeToken" in incoming()) || (incoming().nativeToken is string && incoming().nativeToken.size() <= 20)) &&
         (!("connected" in incoming()) || incoming().connected is bool) &&
-        (!("balanceUSDC" in incoming()) || incoming().balanceUSDC is number);
+        (!("walletCategory" in incoming()) || (incoming().walletCategory is string && incoming().walletCategory.size() <= 50)) &&
+        (!("isEnclaveGenerated" in incoming()) || incoming().isEnclaveGenerated is bool) &&
+        (!("hardwareDetails" in incoming()) || incoming().hardwareDetails is map) &&
+        (!("androidAppName" in incoming()) || (incoming().androidAppName is string && incoming().androidAppName.size() <= 100)) &&
+        (!("lastSyncTimestamp" in incoming()) || isValidTimestampOrString(incoming().lastSyncTimestamp)) &&
+        (!("createdAt" in incoming()) || isValidTimestampOrString(incoming().createdAt)) &&
+        (!("updatedAt" in incoming()) || isValidTimestampOrString(incoming().updatedAt));
+    }
+
+    function hasRequiredExternalWalletKeys() {
+      return incoming().keys().hasAll(["address", "provider", "chain", "connected"]);
     }
 
     function isValidTrade(tradeId) {
       return isValidId(tradeId) &&
-        (!("id" in incoming()) || incoming().id == tradeId) &&
-        (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 50)) &&
-        (!("pair" in incoming()) || (incoming().pair is string && incoming().pair.size() > 0 && incoming().pair.size() <= 50)) &&
-        (!("flashLoanAmount" in incoming()) || (incoming().flashLoanAmount is number && incoming().flashLoanAmount >= 30000)) &&
-        (!("netProfitUSDC" in incoming()) || incoming().netProfitUSDC is number);
+        incoming().keys().hasOnly([
+          "id", "ownerUid", "txHash", "blockNumber", "timestamp", "strategy", "chain",
+          "pair", "flashLoanAmount", "flashLoanProvider", "grossProfitUSDC",
+          "flashLoanFeeUSDC", "gasCostUSDC", "platformFeeUSDC", "netProfitUSDC",
+          "roiPercent", "executionLatencyMs", "mevProtection", "pqcSignature",
+          "status", "routeSummary", "executionNode", "executedAt", "zkProofId",
+          "zkSolvencyProofHash", "zkVerified", "zkVerifierContract", "zkMerkleRoot", "syncedAt"
+        ]) &&
+        incoming().keys().hasAll(["id", "chain", "pair", "flashLoanAmount", "netProfitUSDC"]) &&
+        incoming().id == tradeId &&
+        (!("ownerUid" in incoming()) || isValidId(incoming().ownerUid)) &&
+        (!("txHash" in incoming()) || (incoming().txHash is string && incoming().txHash.size() <= 128)) &&
+        (!("blockNumber" in incoming()) || (incoming().blockNumber is number && incoming().blockNumber >= 0)) &&
+        (!("timestamp" in incoming()) || isValidTimestampOrString(incoming().timestamp)) &&
+        (!("strategy" in incoming()) || (incoming().strategy is string && incoming().strategy.size() <= 50)) &&
+        (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 50) &&
+        (incoming().pair is string && incoming().pair.size() > 0 && incoming().pair.size() <= 50) &&
+        (incoming().flashLoanAmount is number && incoming().flashLoanAmount >= 30000) &&
+        (!("flashLoanProvider" in incoming()) || (incoming().flashLoanProvider is string && incoming().flashLoanProvider.size() <= 100)) &&
+        (!("grossProfitUSDC" in incoming()) || incoming().grossProfitUSDC is number) &&
+        (!("flashLoanFeeUSDC" in incoming()) || (incoming().flashLoanFeeUSDC is number && incoming().flashLoanFeeUSDC >= 0)) &&
+        (!("gasCostUSDC" in incoming()) || (incoming().gasCostUSDC is number && incoming().gasCostUSDC >= 0)) &&
+        (!("platformFeeUSDC" in incoming()) || (incoming().platformFeeUSDC is number && incoming().platformFeeUSDC >= 0)) &&
+        (incoming().netProfitUSDC is number) &&
+        (!("roiPercent" in incoming()) || incoming().roiPercent is number) &&
+        (!("executionLatencyMs" in incoming()) || (incoming().executionLatencyMs is number && incoming().executionLatencyMs >= 0)) &&
+        (!("mevProtection" in incoming()) || (incoming().mevProtection is string && incoming().mevProtection.size() <= 100)) &&
+        (!("pqcSignature" in incoming()) || (incoming().pqcSignature is string && incoming().pqcSignature.size() <= 256)) &&
+        (!("status" in incoming()) || incoming().status in ["CONFIRMED", "SIMULATING", "REVERT_AVOIDED"]) &&
+        (!("routeSummary" in incoming()) || (incoming().routeSummary is string && incoming().routeSummary.size() <= 300)) &&
+        (!("executionNode" in incoming()) || (incoming().executionNode is string && incoming().executionNode.size() <= 100)) &&
+        (!("executedAt" in incoming()) || isValidTimestampOrString(incoming().executedAt)) &&
+        (!("zkProofId" in incoming()) || (incoming().zkProofId is string && incoming().zkProofId.size() <= 128)) &&
+        (!("zkSolvencyProofHash" in incoming()) || (incoming().zkSolvencyProofHash is string && incoming().zkSolvencyProofHash.size() <= 128)) &&
+        (!("zkVerified" in incoming()) || incoming().zkVerified is bool) &&
+        (!("zkVerifierContract" in incoming()) || (incoming().zkVerifierContract is string && incoming().zkVerifierContract.size() <= 128)) &&
+        (!("zkMerkleRoot" in incoming()) || (incoming().zkMerkleRoot is string && incoming().zkMerkleRoot.size() <= 128)) &&
+        (!("syncedAt" in incoming()) || isValidTimestampOrString(incoming().syncedAt));
     }
 
     function isValidOpportunity(oppId) {
       return isValidId(oppId) &&
+        incoming().keys().hasOnly([
+          "id", "timestamp", "strategy", "chain", "targetChain", "pair",
+          "buyExchange", "sellExchange", "buyPrice", "sellPrice", "spreadPercent",
+          "estNetProfitUSDC", "minLoanRequired", "maxLoanCapacity", "gasCostUSD",
+          "mevRiskLevel", "recommendedFlashLoanProvider", "roiPercent", "executionLatencyMs"
+        ]) &&
         (!("id" in incoming()) || incoming().id == oppId) &&
+        (!("timestamp" in incoming()) || isValidTimestampOrString(incoming().timestamp)) &&
+        (!("strategy" in incoming()) || (incoming().strategy is string && incoming().strategy.size() <= 50)) &&
         (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60)) &&
+        (!("targetChain" in incoming()) || (incoming().targetChain is string && incoming().targetChain.size() <= 60)) &&
         (!("pair" in incoming()) || (incoming().pair is string && incoming().pair.size() > 0 && incoming().pair.size() <= 60)) &&
-        (!("spreadPercent" in incoming()) || incoming().spreadPercent is number);
+        (!("buyExchange" in incoming()) || (incoming().buyExchange is string && incoming().buyExchange.size() <= 80)) &&
+        (!("sellExchange" in incoming()) || (incoming().sellExchange is string && incoming().sellExchange.size() <= 80)) &&
+        (!("buyPrice" in incoming()) || incoming().buyPrice is number) &&
+        (!("sellPrice" in incoming()) || incoming().sellPrice is number) &&
+        (!("spreadPercent" in incoming()) || incoming().spreadPercent is number) &&
+        (!("estNetProfitUSDC" in incoming()) || incoming().estNetProfitUSDC is number) &&
+        (!("minLoanRequired" in incoming()) || (incoming().minLoanRequired is number && incoming().minLoanRequired >= 0)) &&
+        (!("maxLoanCapacity" in incoming()) || (incoming().maxLoanCapacity is number && incoming().maxLoanCapacity >= 0)) &&
+        (!("gasCostUSD" in incoming()) || (incoming().gasCostUSD is number && incoming().gasCostUSD >= 0)) &&
+        (!("mevRiskLevel" in incoming()) || (incoming().mevRiskLevel is string && incoming().mevRiskLevel.size() <= 40)) &&
+        (!("recommendedFlashLoanProvider" in incoming()) || (incoming().recommendedFlashLoanProvider is string && incoming().recommendedFlashLoanProvider.size() <= 80)) &&
+        (!("roiPercent" in incoming()) || incoming().roiPercent is number) &&
+        (!("executionLatencyMs" in incoming()) || (incoming().executionLatencyMs is number && incoming().executionLatencyMs >= 0));
+    }
+
+    function hasRequiredOpportunityKeys() {
+      return incoming().keys().hasAll(["id", "chain", "pair", "spreadPercent"]);
     }
 
     function isValidGasTransaction(txId) {
       return isValidId(txId) &&
-        (!("walletAddress" in incoming()) || (incoming().walletAddress is string && incoming().walletAddress.size() > 0 && incoming().walletAddress.size() <= 128)) &&
-        (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60)) &&
-        (!("gasCostUSD" in incoming()) || (incoming().gasCostUSD is number && incoming().gasCostUSD >= 0));
+        incoming().keys().hasOnly([
+          "id", "ownerUid", "walletAddress", "chain", "gasCostUSD",
+          "remainingWalletBalanceUSDC", "tradeId", "autoDeducted",
+          "timestamp", "note", "recordedAt"
+        ]) &&
+        incoming().keys().hasAll(["walletAddress", "chain", "gasCostUSD"]) &&
+        (!("id" in incoming()) || incoming().id == txId) &&
+        (!("ownerUid" in incoming()) || isValidId(incoming().ownerUid)) &&
+        (incoming().walletAddress is string && incoming().walletAddress.size() > 0 && incoming().walletAddress.size() <= 128) &&
+        (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60) &&
+        (incoming().gasCostUSD is number && incoming().gasCostUSD >= 0) &&
+        (!("remainingWalletBalanceUSDC" in incoming()) || (incoming().remainingWalletBalanceUSDC is number && incoming().remainingWalletBalanceUSDC >= 0)) &&
+        (!("tradeId" in incoming()) || (incoming().tradeId is string && incoming().tradeId.size() <= 128)) &&
+        (!("autoDeducted" in incoming()) || incoming().autoDeducted is bool) &&
+        (!("timestamp" in incoming()) || isValidTimestampOrString(incoming().timestamp)) &&
+        (!("note" in incoming()) || (incoming().note is string && incoming().note.size() <= 200)) &&
+        (!("recordedAt" in incoming()) || isValidTimestampOrString(incoming().recordedAt));
     }
 
-    function isValidPlatformSettings() {
-      return (!("circuitBreakerActive" in incoming()) || incoming().circuitBreakerActive is bool) &&
+    function isValidPlatformSettings(settingId) {
+      return isValidId(settingId) &&
+        incoming().keys().hasOnly([
+          "circuitBreakerActive", "continuousTrading247", "minNetProfitThresholdUSDC",
+          "maxGasPerTradeUSD", "minWalletGasReserveUSD", "autoGasDeductionEnabled",
+          "platformFeePercent", "minFlashLoanAmount", "maxSlippagePercent",
+          "quantumRoutingMode", "activeChains", "updatedAt"
+        ]) &&
+        (!("circuitBreakerActive" in incoming()) || incoming().circuitBreakerActive is bool) &&
         (!("continuousTrading247" in incoming()) || incoming().continuousTrading247 is bool) &&
-        (!("minNetProfitThresholdUSDC" in incoming()) || incoming().minNetProfitThresholdUSDC is number) &&
-        (!("maxGasPerTradeUSD" in incoming()) || incoming().maxGasPerTradeUSD is number);
+        (!("minNetProfitThresholdUSDC" in incoming()) || (incoming().minNetProfitThresholdUSDC is number && incoming().minNetProfitThresholdUSDC >= 0)) &&
+        (!("maxGasPerTradeUSD" in incoming()) || (incoming().maxGasPerTradeUSD is number && incoming().maxGasPerTradeUSD >= 0)) &&
+        (!("minWalletGasReserveUSD" in incoming()) || (incoming().minWalletGasReserveUSD is number && incoming().minWalletGasReserveUSD >= 0)) &&
+        (!("autoGasDeductionEnabled" in incoming()) || incoming().autoGasDeductionEnabled is bool) &&
+        (!("platformFeePercent" in incoming()) || (incoming().platformFeePercent is number && incoming().platformFeePercent >= 0 && incoming().platformFeePercent <= 100)) &&
+        (!("minFlashLoanAmount" in incoming()) || (incoming().minFlashLoanAmount is number && incoming().minFlashLoanAmount >= 30000)) &&
+        (!("maxSlippagePercent" in incoming()) || (incoming().maxSlippagePercent is number && incoming().maxSlippagePercent >= 0 && incoming().maxSlippagePercent <= 10)) &&
+        (!("quantumRoutingMode" in incoming()) || (incoming().quantumRoutingMode is string && incoming().quantumRoutingMode.size() <= 60)) &&
+        (!("activeChains" in incoming()) || (
+          incoming().activeChains is list &&
+          incoming().activeChains.size() <= 20 &&
+          (incoming().activeChains.size() == 0 || (incoming().activeChains[0] is string && incoming().activeChains[0].size() <= 40))
+        )) &&
+        (!("updatedAt" in incoming()) || isValidTimestampOrString(incoming().updatedAt));
     }
 
-    function isValidProfitVault() {
-      return (!("totalProtectedProfitsUSDC" in incoming()) || (incoming().totalProtectedProfitsUSDC is number && incoming().totalProtectedProfitsUSDC >= 0)) &&
+    function isValidProfitVault(vaultId) {
+      return isValidId(vaultId) &&
+        incoming().keys().hasOnly([
+          "totalProtectedProfitsUSDC", "hotGasReserveUSDC", "autoSweepEnabled",
+          "autoCompound", "autoCompoundGasPercent", "zeroApprovalGuarded",
+          "privateMempoolActive", "pqcTimelockActive", "reentrancySandboxActive",
+          "gasDrainAnomalyLimitActive", "blockedDrainAttacksCount", "totalSavedFromAttacksUSD",
+          "lastSweptAt", "lastProtectedSweepTimestamp", "vaultStatus", "securityLayers", "updatedAt"
+        ]) &&
+        (!("totalProtectedProfitsUSDC" in incoming()) || (incoming().totalProtectedProfitsUSDC is number && incoming().totalProtectedProfitsUSDC >= 0)) &&
         (!("hotGasReserveUSDC" in incoming()) || (incoming().hotGasReserveUSDC is number && incoming().hotGasReserveUSDC >= 0)) &&
+        (!("autoSweepEnabled" in incoming()) || incoming().autoSweepEnabled is bool) &&
         (!("autoCompound" in incoming()) || incoming().autoCompound is bool) &&
         (!("autoCompoundGasPercent" in incoming()) || (incoming().autoCompoundGasPercent is number && incoming().autoCompoundGasPercent >= 0 && incoming().autoCompoundGasPercent <= 100)) &&
-        (!("vaultStatus" in incoming()) || (incoming().vaultStatus is string && incoming().vaultStatus.size() > 0 && incoming().vaultStatus.size() <= 50));
-    }
-
-    function isValidCircuitBreakerAudit(auditId) {
-      return isValidId(auditId) &&
-        (!("id" in incoming()) || incoming().id == auditId) &&
-        (!("status" in incoming()) || incoming().status in ["ACTIVATED", "DISENGAGED"]) &&
-        (!("triggeredBy" in incoming()) || (incoming().triggeredBy is string && incoming().triggeredBy.size() > 0 && incoming().triggeredBy.size() <= 120)) &&
-        (!("reason" in incoming()) || (incoming().reason is string && incoming().reason.size() > 0 && incoming().reason.size() <= 300)) &&
-        (!("affectedChainsCount" in incoming()) || (incoming().affectedChainsCount is number && incoming().affectedChainsCount >= 0)) &&
-        (!("blockHeight" in incoming()) || (incoming().blockHeight is number && incoming().blockHeight >= 0));
+        (!("zeroApprovalGuarded" in incoming()) || incoming().zeroApprovalGuarded is bool) &&
+        (!("privateMempoolActive" in incoming()) || incoming().privateMempoolActive is bool) &&
+        (!("pqcTimelockActive" in incoming()) || incoming().pqcTimelockActive is bool) &&
+        (!("reentrancySandboxActive" in incoming()) || incoming().reentrancySandboxActive is bool) &&
+        (!("gasDrainAnomalyLimitActive" in incoming()) || incoming().gasDrainAnomalyLimitActive is bool) &&
+        (!("blockedDrainAttacksCount" in incoming()) || (incoming().blockedDrainAttacksCount is number && incoming().blockedDrainAttacksCount >= 0)) &&
+        (!("totalSavedFromAttacksUSD" in incoming()) || (incoming().totalSavedFromAttacksUSD is number && incoming().totalSavedFromAttacksUSD >= 0)) &&
+        (!("lastSweptAt" in incoming()) || (incoming().lastSweptAt is string && incoming().lastSweptAt.size() <= 100)) &&
+        (!("lastProtectedSweepTimestamp" in incoming()) || isValidTimestampOrString(incoming().lastProtectedSweepTimestamp)) &&
+        (!("vaultStatus" in incoming()) || incoming().vaultStatus in ["ARMED_SECURE", "COLD_ENCLAVE_LOCKED"]) &&
+        (!("securityLayers" in incoming()) || incoming().securityLayers is map) &&
+        (!("updatedAt" in incoming()) || isValidTimestampOrString(incoming().updatedAt));
     }
 
     function isValidDrainAttack(attackId) {
       return isValidId(attackId) &&
-        (!("attackerType" in incoming()) || (incoming().attackerType is string && incoming().attackerType.size() > 0 && incoming().attackerType.size() <= 100)) &&
-        (!("vectorBlocked" in incoming()) || (incoming().vectorBlocked is string && incoming().vectorBlocked.size() > 0 && incoming().vectorBlocked.size() <= 150)) &&
-        (!("attemptedDrainUSD" in incoming()) || (incoming().attemptedDrainUSD is number && incoming().attemptedDrainUSD >= 0));
+        incoming().keys().hasOnly([
+          "id", "ownerUid", "timestamp", "attackerType", "vectorBlocked",
+          "attemptedDrainUSD", "mitigationApplied", "threatActor", "recordedAt"
+        ]) &&
+        incoming().keys().hasAll(["attackerType", "vectorBlocked", "attemptedDrainUSD"]) &&
+        (!("id" in incoming()) || incoming().id == attackId) &&
+        (!("ownerUid" in incoming()) || isValidId(incoming().ownerUid)) &&
+        (!("timestamp" in incoming()) || isValidTimestampOrString(incoming().timestamp)) &&
+        (incoming().attackerType is string && incoming().attackerType.size() > 0 && incoming().attackerType.size() <= 100) &&
+        (incoming().vectorBlocked is string && incoming().vectorBlocked.size() > 0 && incoming().vectorBlocked.size() <= 150) &&
+        (incoming().attemptedDrainUSD is number && incoming().attemptedDrainUSD >= 0) &&
+        (!("mitigationApplied" in incoming()) || (incoming().mitigationApplied is string && incoming().mitigationApplied.size() <= 200)) &&
+        (!("threatActor" in incoming()) || (incoming().threatActor is string && incoming().threatActor.size() <= 128)) &&
+        (!("recordedAt" in incoming()) || isValidTimestampOrString(incoming().recordedAt));
     }
 
     function isValidWithdrawal(withdrawalId) {
       return isValidId(withdrawalId) &&
-        (!("userId" in incoming()) || (incoming().userId is string && incoming().userId.size() > 0 && incoming().userId.size() <= 128)) &&
+        incoming().keys().hasOnly([
+          "id", "userId", "ownerUid", "userEmail", "recipientAddress", "chain",
+          "amountUSDC", "feeUSD", "netReceivedUSDC", "asset", "assetPriceUSD",
+          "grossAssetAmount", "netReceivedAssetAmount", "txHash", "timestamp",
+          "status", "pqcSignature", "recordedAt"
+        ]) &&
+        (!("id" in incoming()) || incoming().id == withdrawalId) &&
+        (!("userId" in incoming()) || isValidId(incoming().userId)) &&
+        (!("ownerUid" in incoming()) || isValidId(incoming().ownerUid)) &&
+        (!("userEmail" in incoming()) || (incoming().userEmail is string && incoming().userEmail.size() <= 120)) &&
         (!("recipientAddress" in incoming()) || (incoming().recipientAddress is string && incoming().recipientAddress.size() > 0 && incoming().recipientAddress.size() <= 128)) &&
         (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60)) &&
         (!("amountUSDC" in incoming()) || (incoming().amountUSDC is number && incoming().amountUSDC > 0)) &&
+        (!("feeUSD" in incoming()) || (incoming().feeUSD is number && incoming().feeUSD >= 0)) &&
+        (!("netReceivedUSDC" in incoming()) || (incoming().netReceivedUSDC is number && incoming().netReceivedUSDC >= 0)) &&
         (!("asset" in incoming()) || incoming().asset in ["USDT", "USDC", "BTC", "BNB"]) &&
         (!("assetPriceUSD" in incoming()) || (incoming().assetPriceUSD is number && incoming().assetPriceUSD > 0)) &&
         (!("grossAssetAmount" in incoming()) || (incoming().grossAssetAmount is number && incoming().grossAssetAmount > 0)) &&
         (!("netReceivedAssetAmount" in incoming()) || (incoming().netReceivedAssetAmount is number && incoming().netReceivedAssetAmount >= 0)) &&
-        (!("status" in incoming()) || incoming().status in ["CONFIRMED", "PROCESSING"]);
+        (!("txHash" in incoming()) || (incoming().txHash is string && incoming().txHash.size() <= 128)) &&
+        (!("timestamp" in incoming()) || isValidTimestampOrString(incoming().timestamp)) &&
+        (!("status" in incoming()) || incoming().status in ["CONFIRMED", "PROCESSING"]) &&
+        (!("pqcSignature" in incoming()) || (incoming().pqcSignature is string && incoming().pqcSignature.size() <= 256)) &&
+        (!("recordedAt" in incoming()) || isValidTimestampOrString(incoming().recordedAt));
+    }
+
+    function hasRequiredWithdrawalKeys() {
+      return incoming().keys().hasAll(["userId", "recipientAddress", "chain", "amountUSDC", "status"]);
+    }
+
+    function isValidGasOptimization(configId) {
+      return isValidId(configId) &&
+        incoming().keys().hasOnly([
+          "id", "optimizationMode", "maxGasPriceGwei", "maxGasCostUSDPerTrade",
+          "autoL2DivertOnSpike", "l2DivertThresholdGwei", "calldataCompressionEnabled",
+          "permit2GaslessApprovals", "flashbotsZeroGasFailureShield", "totalGasSavedUSD",
+          "totalGasSpentUSD", "savingsPercentage", "updatedAt"
+        ]) &&
+        (!("id" in incoming()) || incoming().id == configId) &&
+        (!("optimizationMode" in incoming()) || incoming().optimizationMode in ["ultra_saver", "balanced", "aggressive_mev"]) &&
+        (!("maxGasPriceGwei" in incoming()) || (incoming().maxGasPriceGwei is number && incoming().maxGasPriceGwei > 0)) &&
+        (!("maxGasCostUSDPerTrade" in incoming()) || (incoming().maxGasCostUSDPerTrade is number && incoming().maxGasCostUSDPerTrade >= 0)) &&
+        (!("autoL2DivertOnSpike" in incoming()) || incoming().autoL2DivertOnSpike is bool) &&
+        (!("l2DivertThresholdGwei" in incoming()) || (incoming().l2DivertThresholdGwei is number && incoming().l2DivertThresholdGwei >= 0)) &&
+        (!("calldataCompressionEnabled" in incoming()) || incoming().calldataCompressionEnabled is bool) &&
+        (!("permit2GaslessApprovals" in incoming()) || incoming().permit2GaslessApprovals is bool) &&
+        (!("flashbotsZeroGasFailureShield" in incoming()) || incoming().flashbotsZeroGasFailureShield is bool) &&
+        (!("totalGasSavedUSD" in incoming()) || (incoming().totalGasSavedUSD is number && incoming().totalGasSavedUSD >= 0)) &&
+        (!("totalGasSpentUSD" in incoming()) || (incoming().totalGasSpentUSD is number && incoming().totalGasSpentUSD >= 0)) &&
+        (!("savingsPercentage" in incoming()) || (incoming().savingsPercentage is number && incoming().savingsPercentage >= 0 && incoming().savingsPercentage <= 100)) &&
+        (!("updatedAt" in incoming()) || isValidTimestampOrString(incoming().updatedAt));
+    }
+
+    function isValidDecision(decisionId) {
+      return isValidId(decisionId) &&
+        incoming().keys().hasOnly([
+          "decision_id", "ownerUid", "chain", "action", "net_profit_usd",
+          "q_reconciled", "ml_score", "abort_reason", "timestamp_utc"
+        ]) &&
+        (!("decision_id" in incoming()) || isValidId(incoming().decision_id)) &&
+        (!("ownerUid" in incoming()) || isValidId(incoming().ownerUid)) &&
+        (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60)) &&
+        (!("action" in incoming()) || incoming().action in ["EXECUTE", "ABORT"]) &&
+        (!("net_profit_usd" in incoming()) || incoming().net_profit_usd is number) &&
+        (!("q_reconciled" in incoming()) || (incoming().q_reconciled is number && incoming().q_reconciled >= 0)) &&
+        (!("ml_score" in incoming()) || incoming().ml_score is number) &&
+        (!("abort_reason" in incoming()) || (incoming().abort_reason is string && incoming().abort_reason.size() <= 300)) &&
+        (!("timestamp_utc" in incoming()) || isValidTimestampOrString(incoming().timestamp_utc));
+    }
+
+    function hasRequiredDecisionKeys() {
+      return incoming().keys().hasAll(["decision_id", "chain", "action"]);
+    }
+
+    function isValidDenyListItem(itemId) {
+      return isValidId(itemId) &&
+        incoming().keys().hasOnly(["id", "target", "target_type", "reason", "status", "added_at"]) &&
+        (!("id" in incoming()) || incoming().id == itemId) &&
+        (!("target" in incoming()) || (incoming().target is string && incoming().target.size() > 0 && incoming().target.size() <= 128)) &&
+        (!("target_type" in incoming()) || incoming().target_type in ["ADDRESS", "TOKEN", "POOL", "BUILDER", "ROUTER", "SPENDER"]) &&
+        (!("reason" in incoming()) || (incoming().reason is string && incoming().reason.size() > 0 && incoming().reason.size() <= 200)) &&
+        (!("status" in incoming()) || incoming().status in ["ACTIVE_BLOCK", "ACTIVE_QUARANTINE", "SHADOW_MONITOR", "ADMIN_CLEARED"]) &&
+        (!("added_at" in incoming()) || isValidTimestampOrString(incoming().added_at));
+    }
+
+    function isValidRuntimeNode(nodeId) {
+      return isValidId(nodeId) &&
+        incoming().keys().hasOnly(["node_id", "chain", "status", "last_heartbeat"]) &&
+        (!("node_id" in incoming()) || isValidId(incoming().node_id)) &&
+        (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() <= 60)) &&
+        (!("status" in incoming()) || incoming().status in ["HEALTHY", "DEGRADED", "COMPROMISED", "OFFLINE"]) &&
+        (!("last_heartbeat" in incoming()) || isValidTimestampOrString(incoming().last_heartbeat));
+    }
+
+    function isValidHoneytoken(tokenId) {
+      return isValidId(tokenId) &&
+        incoming().keys().hasOnly(["id", "name", "type", "status", "location", "tripwireActive", "lastPing"]) &&
+        (!("id" in incoming()) || incoming().id == tokenId) &&
+        (!("name" in incoming()) || (incoming().name is string && incoming().name.size() > 0 && incoming().name.size() <= 120)) &&
+        (!("type" in incoming()) || incoming().type in ["DECOY_WALLET_KEY", "DECOY_API_KEY", "DECOY_ADMIN_CREDENTIAL"]) &&
+        (!("status" in incoming()) || incoming().status in ["ARMED_MONITORED", "TRIGGERED", "PURGED", "TRIPPED_COMPROMISE"]) &&
+        (!("location" in incoming()) || (incoming().location is string && incoming().location.size() <= 150)) &&
+        (!("tripwireActive" in incoming()) || incoming().tripwireActive is bool) &&
+        (!("lastPing" in incoming()) || isValidTimestampOrString(incoming().lastPing));
+    }
+
+    function isValidSafeModeState(docId) {
+      return isValidId(docId) &&
+        incoming().keys().hasOnly([
+          "isSafeModeActive", "engagedAt", "triggerSignal", "triggerScope",
+          "controlPlaneReadOnly", "allSigningHalted", "pendingBundlesCancelled",
+          "adminPaged", "exitSignoffRequired", "incidentLog", "updatedAt"
+        ]) &&
+        (!("isSafeModeActive" in incoming()) || incoming().isSafeModeActive is bool) &&
+        (!("engagedAt" in incoming()) || isValidTimestampOrString(incoming().engagedAt)) &&
+        (!("triggerSignal" in incoming()) || (incoming().triggerSignal is string && incoming().triggerSignal.size() <= 200)) &&
+        (!("triggerScope" in incoming()) || (incoming().triggerScope is string && incoming().triggerScope.size() <= 120)) &&
+        (!("controlPlaneReadOnly" in incoming()) || incoming().controlPlaneReadOnly is bool) &&
+        (!("allSigningHalted" in incoming()) || incoming().allSigningHalted is bool) &&
+        (!("pendingBundlesCancelled" in incoming()) || incoming().pendingBundlesCancelled is bool) &&
+        (!("adminPaged" in incoming()) || incoming().adminPaged is bool) &&
+        (!("exitSignoffRequired" in incoming()) || incoming().exitSignoffRequired is bool) &&
+        (!("incidentLog" in incoming()) || (incoming().incidentLog is list && incoming().incidentLog.size() <= 100)) &&
+        (!("updatedAt" in incoming()) || isValidTimestampOrString(incoming().updatedAt));
+    }
+
+    function isValidTelemetryRecord(telemetryId) {
+      return isValidId(telemetryId) &&
+        incoming().keys().hasOnly(["id", "ownerUid", "chain", "latencyMs", "blockHeight", "gasPriceGwei", "status", "timestamp"]) &&
+        (!("id" in incoming()) || incoming().id == telemetryId) &&
+        (!("ownerUid" in incoming()) || isValidId(incoming().ownerUid)) &&
+        (!("chain" in incoming()) || (incoming().chain is string && incoming().chain.size() > 0 && incoming().chain.size() <= 60)) &&
+        (!("latencyMs" in incoming()) || (incoming().latencyMs is number && incoming().latencyMs >= 0)) &&
+        (!("blockHeight" in incoming()) || (incoming().blockHeight is number && incoming().blockHeight >= 0)) &&
+        (!("gasPriceGwei" in incoming()) || (incoming().gasPriceGwei is number && incoming().gasPriceGwei >= 0)) &&
+        (!("status" in incoming()) || (incoming().status is string && incoming().status.size() <= 40)) &&
+        (!("timestamp" in incoming()) || isValidTimestampOrString(incoming().timestamp));
     }
 
     function isValidBudgetAlert(alertId) {
       return isValidId(alertId) &&
+        incoming().keys().hasOnly([
+          "id", "costAmount", "budgetAmount", "consumptionPercent", "thresholdExceededPercent",
+          "currencyCode", "budgetName", "projectId", "severity", "notifiedAdminEmail",
+          "acknowledged", "timestamp", "recommendation", "sourceFunction", "recordedAt"
+        ]) &&
+        (!("id" in incoming()) || incoming().id == alertId) &&
         (!("costAmount" in incoming()) || (incoming().costAmount is number && incoming().costAmount >= 0)) &&
         (!("budgetAmount" in incoming()) || (incoming().budgetAmount is number && incoming().budgetAmount > 0)) &&
         (!("consumptionPercent" in incoming()) || (incoming().consumptionPercent is number && incoming().consumptionPercent >= 0)) &&
-        (!("severity" in incoming()) || incoming().severity in ["WARNING", "CRITICAL", "RESOLVED"]) &&
+        (!("thresholdExceededPercent" in incoming()) || (incoming().thresholdExceededPercent is number && incoming().thresholdExceededPercent >= 0)) &&
         (!("currencyCode" in incoming()) || (incoming().currencyCode is string && incoming().currencyCode.size() <= 10)) &&
-        (!("budgetName" in incoming()) || (incoming().budgetName is string && incoming().budgetName.size() <= 150));
+        (!("budgetName" in incoming()) || (incoming().budgetName is string && incoming().budgetName.size() <= 150)) &&
+        (!("projectId" in incoming()) || (incoming().projectId is string && incoming().projectId.size() <= 100)) &&
+        (!("severity" in incoming()) || incoming().severity in ["WARNING", "CRITICAL", "RESOLVED"]) &&
+        (!("notifiedAdminEmail" in incoming()) || (incoming().notifiedAdminEmail is string && incoming().notifiedAdminEmail.size() <= 120)) &&
+        (!("acknowledged" in incoming()) || incoming().acknowledged is bool) &&
+        (!("timestamp" in incoming()) || isValidTimestampOrString(incoming().timestamp)) &&
+        (!("recommendation" in incoming()) || (incoming().recommendation is string && incoming().recommendation.size() <= 300)) &&
+        (!("sourceFunction" in incoming()) || (incoming().sourceFunction is string && incoming().sourceFunction.size() <= 120)) &&
+        (!("recordedAt" in incoming()) || isValidTimestampOrString(incoming().recordedAt));
+    }
+
+    function isValidCircuitBreakerAudit(auditId) {
+      return isValidId(auditId) &&
+        incoming().keys().hasOnly([
+          "id", "timestamp", "status", "triggeredBy", "reason",
+          "affectedChainsCount", "blockHeight", "verificationSignature", "recordedAt"
+        ]) &&
+        incoming().keys().hasAll(["id", "status", "triggeredBy", "reason", "affectedChainsCount"]) &&
+        incoming().id == auditId &&
+        (!("timestamp" in incoming()) || isValidTimestampOrString(incoming().timestamp)) &&
+        incoming().status in ["ACTIVATED", "DISENGAGED"] &&
+        (incoming().triggeredBy is string && incoming().triggeredBy.size() > 0 && incoming().triggeredBy.size() <= 120) &&
+        (incoming().reason is string && incoming().reason.size() > 0 && incoming().reason.size() <= 300) &&
+        (incoming().affectedChainsCount is number && incoming().affectedChainsCount >= 0) &&
+        (!("blockHeight" in incoming()) || (incoming().blockHeight is number && incoming().blockHeight >= 0)) &&
+        (!("verificationSignature" in incoming()) || (incoming().verificationSignature is string && incoming().verificationSignature.size() <= 256)) &&
+        (!("recordedAt" in incoming()) || isValidTimestampOrString(incoming().recordedAt));
     }
 
     // =========================================================================
-    // PILLAR 3: GRANULAR COLLECTION ACCESS RULES
+    // PILLAR 6 & 8: GRANULAR COLLECTION RULES & RESOURCE-ENFORCED QUERIES
     // =========================================================================
 
-    // Users Collection: Profiles, external wallet bindings, and allocations
+    // Startup connection & health ping endpoints (single-document get only; read-only)
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, create, update, delete: if false;
+    }
+
+    match /health/ping {
+      allow get: if isSignedIn();
+      allow list, create, update, delete: if false;
+    }
+
+    // Users Collection: Strict PII isolation & tiered non-privileged profile updates
     match /users/{userId} {
-      allow get, list: if true;
-      allow create: if isSignedIn() && isValidUser(userId) && (
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin() || (
+        isSignedIn() && (
+          resource.data.firebaseUid == request.auth.uid ||
+          (request.auth.token.email_verified == true && resource.data.email == request.auth.token.email)
+        )
+      );
+      allow create: if isVerifiedAccount() && isValidId(userId) && isValidUser(userId) && hasRequiredUserKeys() && (
         isAdmin() ||
         ((userId == request.auth.uid || (("firebaseUid" in incoming()) && incoming().firebaseUid == request.auth.uid)) &&
-         (!("role" in incoming()) || incoming().role in ["retail", "institutional"]) &&
-         (!("status" in incoming()) || incoming().status == "pending"))
+         incoming().role in ["retail", "institutional"] &&
+         (!("status" in incoming()) || incoming().status == "pending") &&
+         (!("allocatedCapital" in incoming()) || incoming().allocatedCapital == 0) &&
+         (!("totalProfitUSDC" in incoming()) || incoming().totalProfitUSDC == 0) &&
+         (!("gasBalanceUSD" in incoming()) || incoming().gasBalanceUSD == 0) &&
+         (!("withdrawnProfitUSDC" in incoming()) || incoming().withdrawnProfitUSDC == 0) &&
+         (!("tradeCount" in incoming()) || incoming().tradeCount == 0))
       );
-      allow update: if isSignedIn() && isValidUser(userId) && (
+      allow update: if isVerifiedAccount() && isValidId(userId) && isValidUser(userId) && (
         isAdmin() ||
         (isOwner(userId) &&
-         (!("id" in incoming()) || incoming().id == existing().id) &&
-         (!("role" in incoming()) || incoming().role == existing().role) &&
-         (!("status" in incoming()) || incoming().status == existing().status))
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           "name", "externalWalletAddress", "externalWalletProvider",
+           "externalWalletCategory", "externalHardwareBrand", "riskTolerance",
+           "autoGasDeductionEnabled", "continuous247Active", "authProvider",
+           "photoURL", "lastActive", "updatedAt"
+         ]) &&
+         incoming().id == existing().id &&
+         incoming().email == existing().email &&
+         incoming().role == existing().role &&
+         incoming().status == existing().status &&
+         (!("createdAt" in existing()) || incoming().createdAt == existing().createdAt) &&
+         (!("firebaseUid" in existing()) || incoming().firebaseUid == existing().firebaseUid))
       );
-      allow delete: if isAdmin();
+      allow delete: if isValidId(userId) && isAdmin();
     }
 
-    // External Wallets Collection: Web3 extension, mobile, hardware, and enclave bindings
+    // External Wallets Collection: Owner-isolated Web3 wallet bindings (never store private keys/mnemonics)
     match /externalWallets/{walletId} {
-      allow get, list: if true;
-      allow create: if isSignedIn() && isValidExternalWallet(walletId);
-      allow update: if isSignedIn() && isValidExternalWallet(walletId) &&
-        (isAdmin() || !("userId" in existing()) || isOwner(existing().userId));
-      allow delete: if isAdmin() || (isSignedIn() && resource.data != null && ("userId" in resource.data) && isOwner(resource.data.userId));
+      allow get: if isSignedIn() && isValidId(walletId) && (
+        isAdmin() ||
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.userId == request.auth.uid ||
+        (request.auth.token.email_verified == true && resource.data.userEmail == request.auth.token.email)
+      );
+      allow list: if isBootstrappedAdmin() || (
+        isSignedIn() && (
+          resource.data.ownerUid == request.auth.uid ||
+          resource.data.userId == request.auth.uid ||
+          (request.auth.token.email_verified == true && resource.data.userEmail == request.auth.token.email)
+        )
+      );
+      allow create: if isVerifiedAccount() && isValidExternalWallet(walletId) && hasRequiredExternalWalletKeys() && (
+        isAdmin() ||
+        ("ownerUid" in incoming() && incoming().ownerUid == request.auth.uid)
+      );
+      allow update: if isVerifiedAccount() && isValidExternalWallet(walletId) && (
+        isAdmin() ||
+        ((existing().ownerUid == request.auth.uid || existing().userId == request.auth.uid) &&
+         (!("ownerUid" in existing()) || incoming().ownerUid == existing().ownerUid) &&
+         (!("userId" in existing()) || incoming().userId == existing().userId) &&
+         (!("createdAt" in existing()) || incoming().createdAt == existing().createdAt) &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           "provider", "chain", "chainId", "connected", "walletCategory",
+           "androidAppName", "lastSyncTimestamp", "updatedAt"
+         ]))
+      );
+      allow delete: if isVerifiedAccount() && isValidId(walletId) && (
+        isAdmin() ||
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.userId == request.auth.uid
+      );
     }
 
     // Trades Collection: Immutable execution ledger (Append-Only)
     match /trades/{tradeId} {
-      allow get, list: if true;
-      allow create: if isSignedIn() && isValidTrade(tradeId);
-      allow update, delete: if false; // Pillar 5: Immutable trade history
-    }
-
-    // Opportunities Collection: Live market arbitrage scanner feeds
-    match /opportunities/{oppId} {
-      allow get, list: if true;
-      allow create, update: if isSignedIn() && isValidOpportunity(oppId);
-      allow delete: if isAdmin();
-    }
-
-    // Gas Transactions: Gas station accounting & automatic deduction logs (Append-Only)
-    match /gasTransactions/{txId} {
-      allow get, list: if true;
-      allow create: if isSignedIn() && isValidGasTransaction(txId);
-      allow update, delete: if false; // Pillar 5: Immutable gas audit ledger
-    }
-
-    // Platform Settings: Global trading limits, 24/7 automation, risk controls
-    match /platformSettings/{settingId} {
-      allow get, list: if true;
-      allow create, update: if isAdmin() && isValidPlatformSettings();
-      allow delete: if isAdmin();
-    }
-
-    // Profit Vault: Enclave cold storage & anti-drain defense state
-    match /profitVault/{vaultId} {
-      allow get, list: if true;
-      allow create, update: if isAdmin() && isValidProfitVault();
-      allow delete: if false; // Pillar 5: Vault state cannot be deleted
-    }
-
-    // Drain Attacks: Blocked mempool exploits & sandwich attacks (Append-Only)
-    match /drainAttacks/{attackId} {
-      allow get, list: if true;
-      allow create: if isSignedIn() && isValidDrainAttack(attackId);
-      allow update, delete: if false; // Pillar 5: Immutable security audit log
-    }
-
-    // Withdrawals: Profit payouts to external wallets
-    match /withdrawals/{withdrawalId} {
-      allow get, list: if true;
-      allow create: if isSignedIn() && isValidWithdrawal(withdrawalId) && (
-        isAdmin() || (!("status" in incoming()) || incoming().status == "PROCESSING")
+      allow get: if isSignedIn() && isValidId(tradeId) && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedAccount() && isValidTrade(tradeId) && (
+        isAdmin() ||
+        ("ownerUid" in incoming() && incoming().ownerUid == request.auth.uid)
       );
-      allow update: if isAdmin();
-      allow delete: if false; // Pillar 5: Immutable withdrawal ledger
+      allow update, delete: if false;
     }
 
-    // Gas Optimization Settings: L2 diversion, calldata compression, Permit2 telemetry
+    // Opportunities Collection: Authenticated scanner feeds (admin-managed)
+    match /opportunities/{oppId} {
+      allow get: if isSignedIn() && isValidId(oppId);
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.spreadPercent is number);
+      allow create: if isVerifiedAccount() && isValidOpportunity(oppId) && hasRequiredOpportunityKeys() && isAdmin();
+      allow update: if isVerifiedAccount() && isValidOpportunity(oppId) && isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          "buyPrice", "sellPrice", "spreadPercent", "estNetProfitUSDC",
+          "gasCostUSD", "mevRiskLevel", "roiPercent", "executionLatencyMs", "timestamp"
+        ]);
+      allow delete: if isValidId(oppId) && isAdmin();
+    }
+
+    // Gas Transactions: Immutable gas fee deduction ledger (Append-Only)
+    match /gasTransactions/{txId} {
+      allow get: if isSignedIn() && isValidId(txId) && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedAccount() && isValidGasTransaction(txId) && (
+        isAdmin() ||
+        ("ownerUid" in incoming() && incoming().ownerUid == request.auth.uid)
+      );
+      allow update, delete: if false;
+    }
+
+    // Platform Settings: Global risk controls & automation (Admin write; authenticated read)
+    match /platformSettings/{settingId} {
+      allow get: if isSignedIn() && isValidId(settingId);
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.circuitBreakerActive is bool);
+      allow create: if isAdmin() && isValidPlatformSettings(settingId) &&
+        incoming().keys().hasAll(["circuitBreakerActive", "continuousTrading247"]);
+      allow update: if isAdmin() && isValidPlatformSettings(settingId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          "circuitBreakerActive", "continuousTrading247", "minNetProfitThresholdUSDC",
+          "maxGasPerTradeUSD", "minWalletGasReserveUSD", "autoGasDeductionEnabled",
+          "platformFeePercent", "minFlashLoanAmount", "maxSlippagePercent",
+          "quantumRoutingMode", "activeChains", "updatedAt"
+        ]);
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // Profit Vault: Enclave cold storage state (Admin write, authenticated telemetry read, no delete)
+    match /profitVault/{vaultId} {
+      allow get: if isSignedIn() && isValidId(vaultId);
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.vaultStatus in ["ARMED_SECURE", "COLD_ENCLAVE_LOCKED"]);
+      allow create: if isAdmin() && isValidProfitVault(vaultId) &&
+        incoming().keys().hasAll(["totalProtectedProfitsUSDC", "vaultStatus"]);
+      allow update: if isAdmin() && isValidProfitVault(vaultId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          "totalProtectedProfitsUSDC", "hotGasReserveUSDC", "autoSweepEnabled",
+          "autoCompound", "autoCompoundGasPercent", "zeroApprovalGuarded",
+          "privateMempoolActive", "pqcTimelockActive", "reentrancySandboxActive",
+          "gasDrainAnomalyLimitActive", "blockedDrainAttacksCount", "totalSavedFromAttacksUSD",
+          "lastSweptAt", "lastProtectedSweepTimestamp", "vaultStatus", "securityLayers", "updatedAt"
+        ]);
+      allow delete: if false;
+    }
+
+    // Drain Attacks: Blocked mempool exploits (Append-Only)
+    match /drainAttacks/{attackId} {
+      allow get: if isSignedIn() && isValidId(attackId) && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedAccount() && isValidDrainAttack(attackId) && (
+        isAdmin() ||
+        ("ownerUid" in incoming() && incoming().ownerUid == request.auth.uid)
+      );
+      allow update, delete: if false;
+    }
+
+    // Withdrawals: Profit payouts to external wallets (Owner/Admin isolated, terminal state locked)
+    match /withdrawals/{withdrawalId} {
+      allow get: if isSignedIn() && isValidId(withdrawalId) && (
+        isAdmin() ||
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.userId == request.auth.uid ||
+        (request.auth.token.email_verified == true && resource.data.userEmail == request.auth.token.email)
+      );
+      allow list: if isBootstrappedAdmin() || (
+        isSignedIn() && (
+          resource.data.ownerUid == request.auth.uid ||
+          resource.data.userId == request.auth.uid ||
+          (request.auth.token.email_verified == true && resource.data.userEmail == request.auth.token.email)
+        )
+      );
+      allow create: if isVerifiedAccount() && isValidWithdrawal(withdrawalId) && hasRequiredWithdrawalKeys() && (
+        isAdmin() ||
+        ("ownerUid" in incoming() && incoming().ownerUid == request.auth.uid && incoming().status == "PROCESSING")
+      );
+      allow update: if isAdmin() && isValidWithdrawal(withdrawalId) &&
+        existing().status != "CONFIRMED" &&
+        incoming().userId == existing().userId &&
+        incoming().amountUSDC == existing().amountUSDC &&
+        incoming().recipientAddress == existing().recipientAddress &&
+        (!("ownerUid" in existing()) || incoming().ownerUid == existing().ownerUid) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(["status", "txHash", "pqcSignature", "recordedAt"]);
+      allow delete: if false;
+    }
+
+    // Gas Optimization Settings: L2 diversion, calldata compression (Admin write)
     match /gasOptimization/{configId} {
-      allow get, list: if true;
-      allow create, update: if isAdmin() &&
-        (!("maxGasPriceGwei" in incoming()) || incoming().maxGasPriceGwei is number);
-      allow delete: if isAdmin();
+      allow get: if isSignedIn() && isValidId(configId);
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.optimizationMode in ["ultra_saver", "balanced", "aggressive_mev"]);
+      allow create: if isAdmin() && isValidGasOptimization(configId) &&
+        incoming().keys().hasAll(["optimizationMode", "maxGasPriceGwei"]);
+      allow update: if isAdmin() && isValidGasOptimization(configId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          "optimizationMode", "maxGasPriceGwei", "maxGasCostUSDPerTrade",
+          "autoL2DivertOnSpike", "l2DivertThresholdGwei", "calldataCompressionEnabled",
+          "permit2GaslessApprovals", "flashbotsZeroGasFailureShield", "totalGasSavedUSD",
+          "totalGasSpentUSD", "savingsPercentage", "updatedAt"
+        ]);
+      allow delete: if isValidId(configId) && isAdmin();
     }
 
-    // AI & Algorithmic Decisions Ledger (Section 20 & Decision Matrix)
+    // AI & Algorithmic Decisions Ledger
     match /decisions/{decisionId} {
-      allow get, list: if true;
-      allow create: if isSignedIn() && isValidId(decisionId);
-      allow update, delete: if isAdmin();
+      allow get: if isSignedIn() && isValidId(decisionId) && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedAccount() && isValidDecision(decisionId) && hasRequiredDecisionKeys() && (
+        isAdmin() ||
+        ("ownerUid" in incoming() && incoming().ownerUid == request.auth.uid)
+      );
+      allow update: if isAdmin() && isValidDecision(decisionId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(["action", "abort_reason", "net_profit_usd", "timestamp_utc"]);
+      allow delete: if isValidId(decisionId) && isAdmin();
     }
 
-    // Threat Intelligence On-Chain Deny List (Section 19)
+    // Threat Intelligence Deny List (Admin only)
     match /deny_list/{itemId} {
-      allow get, list: if true;
-      allow create, update, delete: if isAdmin();
+      allow get: if isValidId(itemId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() && isValidDenyListItem(itemId) &&
+        incoming().keys().hasAll(["target", "target_type", "reason"]);
+      allow update: if isAdmin() && isValidDenyListItem(itemId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(["reason", "status", "added_at"]);
+      allow delete: if isValidId(itemId) && isAdmin();
     }
 
-    // Runtime Integrity Nodes & FIM (Section 19)
+    // Runtime Integrity Nodes & FIM (Admin only)
     match /runtime_nodes/{nodeId} {
-      allow get, list: if true;
-      allow create, update: if isAdmin() && isValidId(nodeId);
-      allow delete: if isAdmin();
+      allow get: if isValidId(nodeId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() && isValidRuntimeNode(nodeId) &&
+        incoming().keys().hasAll(["node_id", "status"]);
+      allow update: if isAdmin() && isValidRuntimeNode(nodeId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(["chain", "status", "last_heartbeat"]);
+      allow delete: if isValidId(nodeId) && isAdmin();
     }
 
-    // Honeytoken Tripwires (Section 19)
+    // Honeytoken Tripwires (Admin only)
     match /honeytokens/{tokenId} {
-      allow get, list: if true;
-      allow create, update: if isAdmin() && isValidId(tokenId);
-      allow delete: if isAdmin();
+      allow get: if isValidId(tokenId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() && isValidHoneytoken(tokenId) &&
+        incoming().keys().hasAll(["id", "name", "type", "status"]);
+      allow update: if isAdmin() && isValidHoneytoken(tokenId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(["status", "tripwireActive", "lastPing"]);
+      allow delete: if isValidId(tokenId) && isAdmin();
     }
 
-    // Safe Mode State & Governance Circuit Breakers
+    // Safe Mode State & Governance Circuit Breakers (Admin only, non-deletable)
     match /safe_mode_state/{docId} {
-      allow get, list: if true;
-      allow create, update: if isAdmin();
+      allow get: if isValidId(docId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() && isValidSafeModeState(docId) &&
+        incoming().keys().hasAll(["isSafeModeActive", "controlPlaneReadOnly", "allSigningHalted"]);
+      allow update: if isAdmin() && isValidSafeModeState(docId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          "isSafeModeActive", "engagedAt", "triggerSignal", "triggerScope",
+          "controlPlaneReadOnly", "allSigningHalted", "pendingBundlesCancelled",
+          "adminPaged", "exitSignoffRequired", "incidentLog", "updatedAt"
+        ]);
       allow delete: if false;
     }
 
     // Coordinator & Per-Chain Telemetry Feeds
     match /telemetry/{telemetryId} {
-      allow get, list: if true;
-      allow create, update: if isSignedIn() && isValidId(telemetryId);
-      allow delete: if isAdmin();
+      allow get: if isSignedIn() && isValidId(telemetryId) && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow list: if isBootstrappedAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedAccount() && isValidTelemetryRecord(telemetryId) &&
+        incoming().keys().hasAll(["id", "chain", "status"]) && (
+          isAdmin() ||
+          ("ownerUid" in incoming() && incoming().ownerUid == request.auth.uid)
+        );
+      allow update: if isAdmin() && isValidTelemetryRecord(telemetryId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(["latencyMs", "blockHeight", "gasPriceGwei", "status", "timestamp"]);
+      allow delete: if isValidId(telemetryId) && isAdmin();
     }
 
-    // Google Cloud Budget Alerts: Monitored spend & 80% consumption threshold alerts
+    // Google Cloud Budget Alerts (Admin read/write)
     match /budgetAlerts/{alertId} {
-      allow get, list: if true;
-      allow create: if isSignedIn() && isValidBudgetAlert(alertId);
-      allow update: if isAdmin() && isValidBudgetAlert(alertId);
-      allow delete: if isAdmin();
+      allow get: if isValidId(alertId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() && isValidBudgetAlert(alertId) &&
+        incoming().keys().hasAll(["costAmount", "budgetAmount", "consumptionPercent", "severity"]);
+      allow update: if isAdmin() && isValidBudgetAlert(alertId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(["acknowledged", "severity", "recommendation"]);
+      allow delete: if isValidId(alertId) && isAdmin();
     }
 
-    // Circuit Breaker Audit: Immutable emergency freeze / resume audit log (Append-Only)
+    // Circuit Breaker Audit: Immutable emergency freeze / resume audit log (Admin append-only)
     match /circuitBreakerAudit/{auditId} {
-      allow get, list: if true;
+      allow get: if isValidId(auditId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
       allow create: if isAdmin() && isValidCircuitBreakerAudit(auditId);
       allow update, delete: if false;
     }
-
-    // Root Catch-All Default Deny (Pillar 1)
-    match /{document=**} {
-      allow read, write: if false;
-    }
   }
 }
-

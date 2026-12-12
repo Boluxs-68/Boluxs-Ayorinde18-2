@@ -268,11 +268,13 @@ export default function App() {
 
   // Restore user session from localStorage and listen to Firebase Auth changes
   useEffect(() => {
+    let bootstrapUser = currentUser;
     try {
       const saved = localStorage.getItem("ayorinde18_active_user");
       if (saved) {
         const parsed = JSON.parse(saved);
         if (parsed?.id && parsed?.email) {
+          bootstrapUser = parsed;
           setCurrentUser(parsed);
           setIsLoggedIn(true);
         }
@@ -300,11 +302,11 @@ export default function App() {
     );
 
     // Bootstrap signed Bearer session token for pre-loaded non-admin user if none stored yet
-    if (!getSessionToken() && currentUser?.id && currentUser.role !== "admin") {
+    if (!getSessionToken() && bootstrapUser?.id && bootstrapUser.role !== "admin") {
       fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId: currentUser.id }),
+        body: JSON.stringify({ userId: bootstrapUser.id }),
       })
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
