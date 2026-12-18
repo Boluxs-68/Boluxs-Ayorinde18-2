@@ -541,32 +541,12 @@ export class TradingOrchestrator {
             ? chainOpps.find((o) => o.id !== chainOpps[0]?.id && o.pair !== chainOpps[0]?.pair)
             : chainOpps[0];
 
-          const fallbackBorrow = Math.max(30000, chainParams.loanUSDC);
-          const fallbackSpread = +(2.04 + Math.random() * 0.28).toFixed(2);
-          const fallbackEstProfit = +(fallbackBorrow * 0.0175 - gasCostUSD).toFixed(2);
-          const matchingOpp: ArbitrageOpportunity = liveOpp || {
-            id: `opp-${targetChain.toLowerCase().replace(/\s+/g, "-")}-s${slotIndex + 1}`,
-            timestamp: "Live",
-            strategy: "simple",
-            chain: targetChain,
-            pair: slotPair,
-            tokens: slotPair.split("/"),
-            buyExchange: slotBuyDex,
-            sellExchange: slotSellDex,
-            buyPrice: 3410,
-            sellPrice: +(3410 * (1 + fallbackSpread / 100)).toFixed(2),
-            spreadPercent: fallbackSpread,
-            estNetProfitUSDC: Math.max(450, fallbackEstProfit),
-            minLoanRequired: 30000,
-            maxLoanCapacity: fallbackBorrow,
-            gasCostUSD,
-            mevRiskLevel: "LOW",
-            routeSteps: [slotBuyDex, slotSellDex],
-            recommendedFlashLoanProvider: "Aave v3" as const,
-            roiPercent: 1.75,
-          };
+          if (!liveOpp) {
+            continue;
+          }
+          const matchingOpp: ArbitrageOpportunity = liveOpp;
 
-          const decisionRecord = decisionEngine.evaluateOpportunity(matchingOpp, Math.floor(70 + Math.random() * 95));
+          const decisionRecord = decisionEngine.evaluateOpportunity(matchingOpp, 80);
           const relayAudit = mevBlockShield.assertPrivateRelayRouting(
             targetChain as SupportedChainId,
             decisionRecord.relays_used || decisionRecord.builders_targeted
@@ -598,96 +578,80 @@ export class TradingOrchestrator {
       }
 
       if (preparedPlans.length === 0) {
-        this.state.statusText = `MEV Optimizer: No selected chains met C1-C14 constraints or gas affordability ($${totalAvailableGas.toFixed(2)} avail).`;
+        this.state.statusText = `Live Scanner: No selected chains currently have a verified live spread meeting C1-C14 constraints (>= 1.50% net after fees/gas).`;
         this.emitStatusUpdate();
         return;
       }
 
-      // Execute all prepared trades (2 per blockchain across all chains) concurrently in parallel
-      const batchReceipts = await Promise.all(
-        preparedPlans.map(async (plan, idx) => {
-          const { targetChain, slotIndex, provider, chainParams, gasCostUSD, gasSavedUSD, matchingOpp, decisionRecord } = plan;
-          const loanAmount = Math.max(30000, decisionRecord.q_reconciled || decisionRecord.borrow_size_q_star || chainParams.loanUSDC);
-          const grossProfitUSDC = decisionRecord.gross_profit_usd;
-          const netProfitUSDC = Math.max(+(loanAmount * 0.015).toFixed(2), decisionRecord.net_profit_usd);
+      const uniqueTargetChains = Array.from(new Set(preparedPlans.map((p) => p.targetChain)));
+      const { getSessionToken } = await import("../lib/authSession");
+      const token = getSessionToken();
+      const res = await fetch("/api/gas/pay-and-trigger", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          chains: uniqueTargetChains,
+          walletAddress: this.walletAddress || DESIGNATED_BURNER_WALLET,
+          totalLoanUSDC: preparedPlans.reduce((sum, p) => sum + Math.max(30000, p.decisionRecord.q_reconciled || p.chainParams.loanUSDC), 0),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
 
-          // Auto-Compound: replenish Hot Gas Reserve from % of net profits when enabled; rest goes to Cold Vault
-          const effectiveRefuelRatio = this.config.autoCompoundEnabled
-            ? Math.max(0, Math.min(0.5, this.config.autoCompoundGasPercent / 100))
-            : 0;
-          const gasReplenishUSDC = +(netProfitUSDC * effectiveRefuelRatio).toFixed(2);
-          const vaultSweepUSDC = +(netProfitUSDC - gasReplenishUSDC).toFixed(2);
+      if (res.status === 412 || json?.requiresWalletSignature) {
+        this.state.statusText = `Wallet signature required: ${json?.error || "Sign prepared calldata via MetaMask/Phantom or configure Cloud KMS in MAINNET_LIVE mode."}`;
+        this.emitStatusUpdate();
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("mainnet-wallet-sign-required", { detail: json }));
+        }
+        return;
+      }
 
-          let remainingGasToDeduct = gasCostUSD;
-          if (this.state.currentGasBalanceUSD >= remainingGasToDeduct) {
-            this.state.currentGasBalanceUSD = +(this.state.currentGasBalanceUSD - remainingGasToDeduct).toFixed(2);
-          } else {
-            remainingGasToDeduct = +(remainingGasToDeduct - this.state.currentGasBalanceUSD).toFixed(2);
-            this.state.currentGasBalanceUSD = 0;
-            this.state.hotGasReserveUSDC = Math.max(0, +(this.state.hotGasReserveUSDC - remainingGasToDeduct).toFixed(2));
-          }
-          this.state.hotGasReserveUSDC = +(this.state.hotGasReserveUSDC + gasReplenishUSDC).toFixed(2);
+      if (!res.ok || !json?.success) {
+        this.state.statusText = `Cycle aborted safely: ${json?.error || `HTTP ${res.status}`}. No unverified trades recorded.`;
+        this.emitStatusUpdate();
+        return;
+      }
 
-          const cycleId = `GCP-SIMUL-${targetChain.substring(0, 3).toUpperCase()}-${Date.now()}-${this.state.consecutiveCycles}-${idx}-S${slotIndex + 1}`;
-          const gasTxRecord: GasTransactionRecord = {
-            id: `GAS-${cycleId}`,
-            walletAddress: this.walletAddress || DESIGNATED_BURNER_WALLET,
-            chain: targetChain,
-            gasCostUSD,
-            remainingWalletBalanceUSDC: +(this.state.currentGasBalanceUSD + this.state.hotGasReserveUSDC).toFixed(2),
-            tradeId: cycleId,
-            autoDeducted: true,
-            timestamp: new Date().toISOString(),
-            note: `Google Cloud Parallel Cycle #${this.state.consecutiveCycles} [Slot ${slotIndex + 1}/2] on ${targetChain} (Saved $${gasSavedUSD})`,
-          };
+      const confirmedTrades: ExecutedTrade[] = Array.isArray(json.trades) ? json.trades : [];
+      let totalBatchNet = 0;
+      let totalBatchGas = 0;
 
-          const primaryRelay = decisionRecord.relays_used?.[0] || "Flashbots Protect";
-          const executedTrade: ExecutedTrade = {
-            id: cycleId,
-            txHash:
-              decisionRecord.tx_hash ||
-              `0x${Array.from({ length: 8 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}...${Array.from({ length: 4 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
-            blockNumber: 20689850 + this.state.consecutiveCycles * 20 + idx,
-            timestamp: "Just now",
-            strategy: "simple",
-            chain: targetChain,
-            pair: matchingOpp?.pair || chainParams.pair,
-            flashLoanAmount: loanAmount,
-            flashLoanProvider: provider,
-            grossProfitUSDC,
-            flashLoanFeeUSDC: decisionRecord.fees?.flash || +(loanAmount * 0.0002).toFixed(2),
-            gasCostUSDC: gasCostUSD,
-            platformFeeUSDC: +(grossProfitUSDC * 0.05).toFixed(2),
-            netProfitUSDC,
-            roiPercent: +((netProfitUSDC / loanAmount) * 100).toFixed(2),
-            executionLatencyMs: Math.floor(10 + Math.random() * 8),
-            mevProtection: `${primaryRelay} Private Relay [Slot ${slotIndex + 1}/2 Simultaneous Bundle]`,
-            pqcSignature: "CRYSTALS-Kyber-1024 [Lattice Signed Vault]",
-            status: "CONFIRMED",
-            routeSummary: `${matchingOpp?.buyExchange || chainParams.buyDex} -> ${matchingOpp?.sellExchange || chainParams.sellDex} (${targetChain} · Trade ${slotIndex + 1}/2)`,
-            executionNode: "google-cloud-europe-west2-vps-parallel",
-          };
+      for (const executedTrade of confirmedTrades) {
+        const netProfitUSDC = Number(executedTrade.netProfitUSDC) || 0;
+        const gasCostUSD = Number(executedTrade.gasCostUSDC || (executedTrade as any).gasCostUSD) || 0;
+        totalBatchNet = +(totalBatchNet + netProfitUSDC).toFixed(2);
+        totalBatchGas = +(totalBatchGas + gasCostUSD).toFixed(2);
+        this.state.totalTradesExecuted += 1;
+        this.state.totalGasPaidUSD = +(this.state.totalGasPaidUSD + gasCostUSD).toFixed(2);
+        this.state.totalNetProfitUSDC = +(this.state.totalNetProfitUSDC + netProfitUSDC).toFixed(2);
 
-          this.state.totalTradesExecuted += 1;
-          this.state.totalGasPaidUSD = +(this.state.totalGasPaidUSD + gasCostUSD).toFixed(2);
-          this.state.totalNetProfitUSDC = +(this.state.totalNetProfitUSDC + netProfitUSDC).toFixed(2);
-          this.totalProtectedProfitsUSDC = +(this.totalProtectedProfitsUSDC + vaultSweepUSDC).toFixed(2);
+        const gasTxRecord: GasTransactionRecord = {
+          id: `GAS-${executedTrade.id}`,
+          walletAddress: this.walletAddress || DESIGNATED_BURNER_WALLET,
+          chain: executedTrade.chain,
+          gasCostUSD,
+          remainingWalletBalanceUSDC: +(this.state.currentGasBalanceUSD + this.state.hotGasReserveUSDC).toFixed(2),
+          tradeId: executedTrade.id,
+          autoDeducted: true,
+          timestamp: executedTrade.timestamp || new Date().toISOString(),
+          note: `On-chain verified gas receipt on ${executedTrade.chain} (${executedTrade.txHash.slice(0, 12)}...)`,
+        };
+        await recordGasDeductionInFirestore(gasTxRecord).catch(() => {});
+        await recordTradeInFirestore(executedTrade).catch(() => {});
+        this.emitTradeExecuted(executedTrade, gasCostUSD, netProfitUSDC);
+        this.emitGasDeducted(gasTxRecord);
+      }
 
-          await recordGasDeductionInFirestore(gasTxRecord).catch(() => {});
-          await recordTradeInFirestore(executedTrade).catch(() => {});
-          this.emitTradeExecuted(executedTrade, gasCostUSD, netProfitUSDC);
-          this.emitGasDeducted(gasTxRecord);
-
-          return { targetChain, gasCostUSD, netProfitUSDC, vaultSweepUSDC };
-        })
-      );
-
-      const totalBatchNet = +batchReceipts.reduce((acc, r) => acc + r.netProfitUSDC, 0).toFixed(2);
-      const totalBatchGas = +batchReceipts.reduce((acc, r) => acc + r.gasCostUSD, 0).toFixed(2);
-      const totalBatchVault = +batchReceipts.reduce((acc, r) => acc + r.vaultSweepUSDC, 0).toFixed(2);
+      const totalBatchVault = Number(json.vaultSweepUSDC) || 0;
+      const hotAdded = Number(json.hotGasReserveAddedUSDC) || 0;
+      this.totalProtectedProfitsUSDC = +(this.totalProtectedProfitsUSDC + totalBatchVault).toFixed(2);
+      this.state.hotGasReserveUSDC = +(this.state.hotGasReserveUSDC + hotAdded).toFixed(2);
 
       this.state.lastExecutionTimestamp = new Date().toISOString();
-      this.state.statusText = `Google Cloud Parallel Cycle #${this.state.consecutiveCycles}: Executed ${batchReceipts.length} simultaneous trades (${TRADES_PER_CHAIN}/chain across ${chains.length} blockchains, +$${totalBatchNet.toLocaleString()} net profit, $${totalBatchGas.toFixed(2)} gas auto-paid, $${totalBatchVault.toLocaleString()} swept to Cold Vault).`;
+      this.state.statusText = `Verified On-Chain Cycle #${this.state.consecutiveCycles}: ${confirmedTrades.length} confirmed trades (+$${totalBatchNet.toLocaleString()} net profit, $${totalBatchGas.toFixed(2)} gas, $${totalBatchVault.toLocaleString()} vaulted).`;
 
       const updatedVaultState: ProtectedProfitVaultState = {
         totalProtectedProfitsUSDC: this.totalProtectedProfitsUSDC,
@@ -707,16 +671,10 @@ export class TradingOrchestrator {
       await saveProfitVaultStateToFirestore(updatedVaultState).catch(() => {});
       this.emitVaultUpdated(updatedVaultState);
       this.emitStatusUpdate();
-
-      if (this.config.googleCloudExecution) {
-        fetch("/api/cloud-trader/trigger-cycle", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chains }),
-        }).catch(() => {});
-      }
-    } catch (err) {
+    } catch (err: any) {
       console.warn("Orchestrator cycle error:", err);
+      this.state.statusText = `Execution halted safely: ${err?.message || "RPC error"}. No simulated profit credited.`;
+      this.emitStatusUpdate();
     } finally {
       this.isProcessingCycle = false;
     }

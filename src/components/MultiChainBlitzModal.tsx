@@ -140,28 +140,26 @@ export const MultiChainBlitzModal: React.FC<MultiChainBlitzModalProps> = ({
   const handlePayGasAndExecute = async () => {
     setIsExecuting(true);
     setExecutionResult(null);
-    setExecutionStep("1/4: Authorizing optimized multi-chain gas fee payment from wallet...");
+    setExecutionStep("1/3: Requesting live multi-chain execution batch from coordinator...");
 
     try {
-      // Step 1: Multi-chain gas deduction
-      await new Promise((r) => setTimeout(r, 600));
-      if (!isMountedRef.current) return;
-      const perTradeLoan = Math.max(30000, Math.round(totalLoanUSDC / Math.max(1, selectedChains.length * 2)));
-      setExecutionStep(
-        `2/4: Borrowing $${totalLoanUSDC.toLocaleString()} flash loans ($${perTradeLoan.toLocaleString()}/trade × 2 trades/chain × ${selectedChains.length} chains = ${selectedChains.length * 2} simultaneous trades) across ${FLASH_PROVIDERS.length} providers...`
-      );
-
-      // Step 2: Atomic concurrent routing
-      await new Promise((r) => setTimeout(r, 800));
-      if (!isMountedRef.current) return;
-      setExecutionStep("3/4: Disagreeing orderbook spreads matched & atomic parallel execution broadcast...");
+      const ethProvider = typeof window !== "undefined" ? (window as any).ethereum : null;
+      const solProvider = typeof window !== "undefined" ? (window as any).solana : null;
+      let walletAddress = "";
+      let solAddress = "";
+      if (ethProvider?.selectedAddress) {
+        walletAddress = ethProvider.selectedAddress;
+      }
+      if (solProvider?.publicKey?.toString) {
+        solAddress = solProvider.publicKey.toString();
+      }
 
       const res = await fetch("/api/gas/pay-and-trigger", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           role,
-          walletAddress: "0x38B90192A49e59B76104F5E6c3b63291E78891E7",
+          walletAddress: walletAddress || solAddress || undefined,
           chains: selectedChains,
           totalLoanUSDC,
           optimizedGasUSD: estimatedGasUSD,
@@ -170,42 +168,122 @@ export const MultiChainBlitzModal: React.FC<MultiChainBlitzModalProps> = ({
 
       if (!isMountedRef.current) return;
 
-      if (res.ok) {
-        const data = await res.json();
-        // Record savings in Gas Optimizer
-        optimizationResults.forEach((r) => gasOptimizer.recordTradeSavings(r));
-        setExecutionStep("4/4: Multi-block settlement verified on-chain. Loans repaid + profits secured!");
-        await new Promise((r) => setTimeout(r, 500));
+      if (res.status === 412) {
+        const errData = await res.json().catch(() => ({}));
+        const prepared = Array.isArray(errData?.preparedTransactions)
+          ? errData.preparedTransactions
+          : [];
+        if (prepared.length === 0) {
+          setExecutionStep(
+            `Halted: ${errData?.message || errData?.error || "No prepared mainnet transactions available. Deploy routers and verify live spreads first."}`
+          );
+          return;
+        }
+
+        setExecutionStep(
+          "2/3: Awaiting real wallet signatures (MetaMask / EIP-1193 for EVM, Phantom for Solana)..."
+        );
+
+        let evmSigner = walletAddress;
+        if (!evmSigner && ethProvider?.request && prepared.some((t: any) => t.chain !== "Solana" && t.ready)) {
+          const accounts: string[] = await ethProvider.request({ method: "eth_requestAccounts" });
+          evmSigner = accounts?.[0] || "";
+        }
+        if (!solAddress && solProvider?.connect && prepared.some((t: any) => t.chain === "Solana" && t.ready)) {
+          const resp = await solProvider.connect();
+          solAddress = resp?.publicKey?.toString?.() || "";
+        }
+
+        setExecutionStep("3/3: Broadcasting signed transactions & verifying on-chain receipts...");
+        const walletExec = await mainnetExecutionEngine.executePreparedBatchViaWallets(
+          prepared,
+          ethProvider,
+          evmSigner,
+          solProvider,
+          solAddress
+        );
         if (!isMountedRef.current) return;
+
+        if (walletExec.confirmedTrades.length === 0) {
+          setExecutionStep(
+            `Halted: ${walletExec.errors.join(" | ") || "No transactions confirmed on-chain."}`
+          );
+          return;
+        }
+
+        const totalGas = walletExec.confirmedTrades.reduce((a, t) => a + (Number(t.gasCostUSDC) || 0), 0);
+        const totalNet = walletExec.confirmedTrades.reduce((a, t) => a + (Number(t.netProfitUSDC) || 0), 0);
+        const totalGross = walletExec.confirmedTrades.reduce((a, t) => a + (Number(t.grossProfitUSDC) || 0), 0);
+        const confirmedChains = Array.from(new Set(walletExec.confirmedTrades.map((t) => t.chain as Blockchain)));
+        optimizationResults.forEach((r) => gasOptimizer.recordTradeSavings(r));
 
         const result: MultiChainBlitzExecutionResult = {
           executionId: `BLITZ-${Date.now()}`,
-          timestamp: "Just now",
-          chainsTargeted: selectedChains,
-          totalFlashBorrowedUSDC: totalLoanUSDC,
-          loanAllocations: [
-            { provider: "MakerDAO / Spark DssFlash", chain: "Ethereum", amountUSDC: Math.round(totalLoanUSDC * 0.35), feePercent: 0, poolLiquidity: 1200000000, status: "REPAID_WITH_PROFIT" },
-            { provider: "Aave v3 Multi-Chain Vault", chain: "Arbitrum One", amountUSDC: Math.round(totalLoanUSDC * 0.25), feePercent: 0.05, poolLiquidity: 840000000, status: "REPAID_WITH_PROFIT" },
-            { provider: "Balancer v2 Composable Vault", chain: "Polygon PoS", amountUSDC: Math.round(totalLoanUSDC * 0.20), feePercent: 0, poolLiquidity: 420000000, status: "REPAID_WITH_PROFIT" },
-            { provider: "Uniswap v3 Flash Swaps", chain: "Optimism", amountUSDC: Math.round(totalLoanUSDC * 0.10), feePercent: 0.05, poolLiquidity: 650000000, status: "REPAID_WITH_PROFIT" },
-            { provider: "Morpho Blue Flash Engine", chain: "Base", amountUSDC: Math.round(totalLoanUSDC * 0.10), feePercent: 0, poolLiquidity: 310000000, status: "REPAID_WITH_PROFIT" },
-          ],
-          gasPaidTotalUSD: data.totalGasPaidUSD || estimatedGasUSD,
+          timestamp: new Date().toISOString(),
+          chainsTargeted: confirmedChains,
+          totalFlashBorrowedUSDC: walletExec.confirmedTrades.reduce((a, t) => a + (Number(t.flashLoanAmount) || 0), 0),
+          loanAllocations: [],
+          gasPaidTotalUSD: +totalGas.toFixed(2),
+          gasBreakdown: walletExec.confirmedGas,
+          trades: walletExec.confirmedTrades.map((t) => ({
+            ...t,
+            gasCostUSD: t.gasCostUSDC,
+            latencyMs: t.executionLatencyMs,
+            buyExchange: t.routeSummary?.split("->")?.[0]?.trim() || "",
+            sellExchange: t.routeSummary?.split("->")?.[1]?.trim() || "",
+          })) as any,
+          totalGrossProfitUSDC: +totalGross.toFixed(2),
+          totalNetProfitUSDC: +totalNet.toFixed(2),
+          aggregateRoiPercent: totalLoanUSDC > 0 ? +((totalNet / totalLoanUSDC) * 100).toFixed(3) : 0,
+          executionLatencyMs: walletExec.confirmedTrades[0]?.executionLatencyMs || 0,
+          pqcVerification: "On-Chain Receipt Verified (EIP-1193 / Phantom)",
+          aegisShieldStatus: "MAINNET_RECEIPT_VERIFIED",
+        };
+        setExecutionResult(result);
+        onExecutionCompleted(result);
+        setExecutionStep(
+          walletExec.errors.length > 0
+            ? `Partial settlement: ${walletExec.confirmedTrades.length} confirmed. Notes: ${walletExec.errors.join(" | ")}`
+            : `Confirmed ${walletExec.confirmedTrades.length} real on-chain trade(s) across ${confirmedChains.length} blockchain(s).`
+        );
+        return;
+      }
+
+      if (res.ok) {
+        const data = await res.json();
+        const trades = Array.isArray(data.trades) ? data.trades : [];
+        if (trades.length === 0) {
+          setExecutionStep(data?.message || "No confirmed on-chain trades returned by server.");
+          return;
+        }
+        optimizationResults.forEach((r) => gasOptimizer.recordTradeSavings(r));
+        const totalNet = Number(data.totalNetProfitUSDC) || 0;
+        const totalGross = Number(data.totalGrossProfitUSDC) || 0;
+        const totalGas = Number(data.totalGasPaidUSD) || 0;
+
+        const result: MultiChainBlitzExecutionResult = {
+          executionId: `BLITZ-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          chainsTargeted: Array.from(new Set(trades.map((t: any) => t.chain as Blockchain))),
+          totalFlashBorrowedUSDC: trades.reduce((a: number, t: any) => a + (Number(t.flashLoanAmount) || 0), 0),
+          loanAllocations: [],
+          gasPaidTotalUSD: totalGas,
           gasBreakdown: data.gasBreakdown || [],
-          trades: data.trades || [],
-          totalGrossProfitUSDC: data.totalGrossProfitUSDC || 5450,
-          totalNetProfitUSDC: data.totalNetProfitUSDC || 5250,
-          aggregateRoiPercent: +( (data.totalNetProfitUSDC / totalLoanUSDC) * 100 ).toFixed(3),
-          executionLatencyMs: data.executionLatencyMs || 14,
-          pqcVerification: "CRYSTALS-Kyber-1024 [Lattice Multi-Chain Signature]",
-          aegisShieldStatus: "MILITARY_ENCLAVE_NOMINAL",
+          trades,
+          totalGrossProfitUSDC: totalGross,
+          totalNetProfitUSDC: totalNet,
+          aggregateRoiPercent: totalLoanUSDC > 0 ? +((totalNet / totalLoanUSDC) * 100).toFixed(3) : 0,
+          executionLatencyMs: Number(data.executionLatencyMs) || 0,
+          pqcVerification: "KMS HSM Receipt Verified",
+          aegisShieldStatus: "MAINNET_RECEIPT_VERIFIED",
         };
 
         setExecutionResult(result);
         onExecutionCompleted(result);
+        setExecutionStep("Multi-chain settlement verified on-chain.");
       } else {
         const errData = await res.json().catch(() => ({}));
-        setExecutionStep(`Halted: ${errData?.message || errData?.error || "Flash loan rejected by pool liquidity guard."}`);
+        setExecutionStep(`Halted: ${errData?.message || errData?.error || "Flash loan rejected by mainnet guard."}`);
       }
     } catch (e: any) {
       console.error(e);

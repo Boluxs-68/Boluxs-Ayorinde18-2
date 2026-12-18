@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import WsWebSocket from "ws";
 import { Blockchain, BootChecklistState, MainnetPreflightCheck } from "../types";
+import { getResolvedRouterAddress } from "./contractCompiler.ts";
 
 export interface ChainVerificationSpec {
   chain: Blockchain;
@@ -445,7 +446,7 @@ let cachedProbesAtMs = 0;
 export async function probeChainLive(spec: ChainVerificationSpec): Promise<LiveChainProbeResult> {
   const { url: rpcUrl, tier } = resolveChainRpcUrl(spec);
   const wssUrl = resolveChainWssUrl(spec);
-  const customRouterRaw = (process.env[spec.routerEnvVar] || "").trim();
+  const customRouterRaw = getResolvedRouterAddress(spec.chain) || (process.env[spec.routerEnvVar] || "").trim();
   const isEvm = spec.chain !== "Solana";
   const customRouterConfigured = isEvm
     ? /^0x[a-fA-F0-9]{40}$/.test(customRouterRaw)
@@ -634,10 +635,14 @@ export async function evaluateMainnetReadiness(
       : 0;
 
   const kmsKeyRing = (process.env.GCP_KMS_KEY_RING || "").trim();
-  const kmsCryptoKey = (process.env.GCP_KMS_CRYPTO_KEY || "").trim();
+  const kmsCryptoKey = (process.env.GCP_KMS_CRYPTO_KEY || process.env.GCP_KMS_KEY_NAME || "").trim();
+  const kmsResource = (process.env.GCP_KMS_KEY_RESOURCE || "").trim();
   const executorWallet = (process.env.EXECUTOR_WALLET_ADDRESS || "").trim();
   const hasExecutorWallet = /^0x[a-fA-F0-9]{40}$/.test(executorWallet);
-  const kmsConfigured = Boolean(kmsKeyRing && kmsCryptoKey && (process.env.GOOGLE_APPLICATION_CREDENTIALS || hasExecutorWallet));
+  const kmsConfigured = Boolean(
+    (kmsResource || (kmsKeyRing && kmsCryptoKey)) &&
+      (process.env.GOOGLE_APPLICATION_CREDENTIALS || hasExecutorWallet || kmsResource)
+  );
 
   const flashbotsAuthConfigured = Boolean((process.env.FLASHBOTS_AUTH_KEY || "").trim());
   const jitoAuthConfigured = Boolean((process.env.JITO_AUTH_KEY || "").trim());
@@ -1233,9 +1238,14 @@ export async function relaySignedPrivateTransaction(input: {
     });
 
     const authKeyRaw = (process.env.FLASHBOTS_AUTH_KEY || "").trim();
-    const authWallet = /^0x[a-fA-F0-9]{64}$/.test(authKeyRaw)
-      ? new ethers.Wallet(authKeyRaw)
-      : ethers.Wallet.createRandom();
+    const hasValidAuthKey = /^0x[a-fA-F0-9]{64}$/.test(authKeyRaw);
+    if (!hasValidAuthKey && (process.env.EXECUTION_MODE || "").trim().toUpperCase() === "MAINNET_LIVE") {
+      throw new Error("FLASHBOTS_AUTH_KEY is required in MAINNET_LIVE mode to authenticate private bundle relays");
+    }
+    if (!hasValidAuthKey) {
+      throw new Error("FLASHBOTS_AUTH_KEY missing or invalid (expected 0x-prefixed 64-char hex private key for X-Flashbots-Signature)");
+    }
+    const authWallet = new ethers.Wallet(authKeyRaw);
     const signature = await authWallet.signMessage(ethers.id(payloadBody));
 
     const res = await fetch(relayUrl, {

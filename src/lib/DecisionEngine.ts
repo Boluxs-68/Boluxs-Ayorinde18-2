@@ -424,11 +424,14 @@ export class DecisionEngine {
     mc_paths: number;
   } {
     const outcomes: number[] = [];
+    // Deterministic Halton-inspired low-discrepancy sequence for repeatable VaR/CVaR stress testing
     for (let i = 0; i < paths; i++) {
-      // Stochastic variance: slippage jitter (-15 to +15 bps), base fee spike probability (5%), builder tip competition (0-20%)
-      const slippageShock = (Math.random() - 0.48) * (qReconciled * 0.0015);
-      const gasShock = Math.random() < 0.06 ? Math.random() * 25 : Math.random() * 4;
-      const builderAuctionHaircut = Math.random() * (netProfitUSD * 0.12);
+      const u1 = ((i * 0.7548776662) % 1);
+      const u2 = ((i * 0.5698402909) % 1);
+      const u3 = ((i * 0.4301597090) % 1);
+      const slippageShock = (u1 - 0.48) * (qReconciled * 0.0015);
+      const gasShock = u2 < 0.06 ? u3 * 25 : u3 * 4;
+      const builderAuctionHaircut = u2 * (netProfitUSD * 0.12);
       const simulatedPnl = netProfitUSD - slippageShock - gasShock - builderAuctionHaircut;
       outcomes.push(simulatedPnl);
     }
@@ -747,7 +750,7 @@ export class DecisionEngine {
     oraclePriceB?: number
   ): DecisionRecord {
     this.totalEvaluations += 1;
-    const decisionId = `dec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const decisionId = `dec-${Date.now().toString(36)}-${this.totalEvaluations.toString(36)}`;
     const timestampUtc = new Date().toISOString();
     const chain = opportunity.chain || "Ethereum";
     const venues = [opportunity.buyExchange, opportunity.sellExchange];
@@ -804,7 +807,7 @@ export class DecisionEngine {
     const maxAllowedBorrowForPool = (shallowestPoolLiquidityUSD * maxBorrowPctOfPoolLiq) / 100;
 
     const priceA = oraclePriceA || opportunity.buyPrice || 2500;
-    const priceB = oraclePriceB || opportunity.buyPrice * (1 + (Math.random() * 0.0008 - 0.0004));
+    const priceB = oraclePriceB || opportunity.buyPrice || priceA;
     const oracleDivergenceActualBps = Math.abs((priceA - priceB) / ((priceA + priceB) / 2)) * 10000;
 
     // Section 0 & C12: Circuit breaker state
@@ -994,12 +997,9 @@ export class DecisionEngine {
       constraints_checked: constraintsChecked,
       action,
       abort_reason: abortReason,
-      tx_hash:
-        action === "EXECUTE"
-          ? `0x${Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`
-          : null,
-      included: action === "EXECUTE" ? true : null,
-      realized_net_profit_usd: action === "EXECUTE" ? +(netProfitUSD * 0.98).toFixed(2) : null,
+      tx_hash: null,
+      included: null,
+      realized_net_profit_usd: null,
       quotes_age_ms: quoteAgeMs,
       // SECTION 20.3 REQUIRED SPECIFICATION FIELDS
       strategy_module: strategyModuleId,
@@ -1123,13 +1123,10 @@ export class DecisionEngine {
           ? this.currentOpportunities.filter((opp) => this.loopConfig.selectedChains.includes(opp.chain))
           : this.currentOpportunities;
 
-      const evaluated = selectedOpps.map((opp) => {
-        const quoteAge = Math.floor(65 + Math.random() * 95);
-        return {
-          opp,
-          decision: this.evaluateOpportunity(opp, quoteAge),
-        };
-      });
+      const evaluated = selectedOpps.map((opp) => ({
+        opp,
+        decision: this.evaluateOpportunity(opp, 80),
+      }));
 
       // Filter for executable decisions with positive simulated net profit
       const viable = evaluated.filter((e) => e.decision.action === "EXECUTE" && e.decision.net_profit_usd > 0);
@@ -1151,23 +1148,46 @@ export class DecisionEngine {
       }
 
       chosenDecision = uniqueChainBatch[0].decision;
+      const targetChains = uniqueChainBatch.map((e) => e.opp.chain);
+      const { getSessionToken } = await import("./authSession");
+      const token = getSessionToken();
+      const res = await fetch("/api/gas/pay-and-trigger", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          chains: targetChains,
+          walletAddress: this.walletAddress,
+          totalLoanUSDC: uniqueChainBatch.reduce((sum, e) => sum + Math.max(30000, e.decision.q_reconciled), 0),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+
+      if (res.status === 412 || json?.requiresWalletSignature) {
+        this.broadcastStatus(
+          `Wallet Signature Required: ${json?.error || "Connect wallet or enable Cloud KMS in MAINNET_LIVE mode."}`,
+          false
+        );
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("mainnet-wallet-sign-required", { detail: json }));
+        }
+        return chosenDecision;
+      }
+
+      if (!res.ok || !json?.success) {
+        this.broadcastStatus(`Execution aborted safely: ${json?.error || `HTTP ${res.status}`}.`, false);
+        return chosenDecision;
+      }
+
+      const confirmedTrades: ExecutedTrade[] = Array.isArray(json.trades) ? json.trades : [];
       let batchNetTotal = 0;
       let batchGasTotal = 0;
 
-      for (const entry of uniqueChainBatch) {
-        const decisionItem = entry.decision;
-        const targetCandidate = entry.opp;
-
-        const loanAmount = Math.max(30000, Math.min(this.config.maxBorrowPerTradeUsd, decisionItem.q_reconciled));
-        const grossProfitUSDC = decisionItem.gross_profit_usd;
-        const netProfitUSDC = decisionItem.net_profit_usd;
-        const gasCostUSD = decisionItem.fees.gas;
-
-        const autoRefuelAmount = +(netProfitUSDC * this.loopConfig.autoRefuelPercent).toFixed(2);
-        const vaultSweepAmount = +(netProfitUSDC * this.loopConfig.autoVaultSweepPercent).toFixed(2);
-
-        this.hotGasReserveUSDC = Math.max(0, +(this.hotGasReserveUSDC - gasCostUSD + autoRefuelAmount).toFixed(2));
-        this.totalProtectedProfitsUSDC = +(this.totalProtectedProfitsUSDC + vaultSweepAmount).toFixed(2);
+      for (const executedTrade of confirmedTrades) {
+        const gasCostUSD = Number(executedTrade.gasCostUSDC || (executedTrade as any).gasCostUSD) || 0;
+        const netProfitUSDC = Number(executedTrade.netProfitUSDC) || 0;
         this.totalGasPaidUSD = +(this.totalGasPaidUSD + gasCostUSD).toFixed(2);
         this.totalNetProfitUSDC = +(this.totalNetProfitUSDC + netProfitUSDC).toFixed(2);
         this.totalTradesExecuted += 1;
@@ -1175,55 +1195,36 @@ export class DecisionEngine {
         batchGasTotal = +(batchGasTotal + gasCostUSD).toFixed(2);
 
         const gasTx: GasTransactionRecord = {
-          id: `GAS-v5-${Date.now()}-${this.totalTradesExecuted}`,
+          id: `GAS-v5-${executedTrade.id}`,
           walletAddress: this.walletAddress,
-          chain: targetCandidate.chain,
+          chain: executedTrade.chain,
           gasCostUSD,
           remainingWalletBalanceUSDC: this.currentWalletBalanceUSDC,
-          tradeId: decisionItem.decision_id,
+          tradeId: executedTrade.id,
           autoDeducted: true,
-          timestamp: new Date().toISOString(),
-          note: `v5.0 Atomic Flash Loan via ${decisionItem.builders_targeted[0] || "Titan Builder"} (MPC: ${decisionItem.mpc_realized_pct}%)`,
+          timestamp: executedTrade.timestamp || new Date().toISOString(),
+          note: `Receipt-verified v5.0 execution (${executedTrade.txHash.slice(0, 12)}...)`,
         };
-
         recordGasDeductionInFirestore(gasTx).catch(() => {});
         this.gasCallbacks.forEach((cb) => cb(gasTx));
-
-        const primaryBuilder = decisionItem.builders_targeted[0] || "Titan Builder";
-        const executedTrade: ExecutedTrade = {
-          id: decisionItem.decision_id,
-          txHash: decisionItem.tx_hash || `0x${Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
-          blockNumber: Math.floor(20689900 + this.totalTradesExecuted),
-          timestamp: "Just now",
-          strategy: targetCandidate.strategy,
-          chain: targetCandidate.chain,
-          pair: targetCandidate.pair,
-          flashLoanAmount: loanAmount,
-          flashLoanProvider: targetCandidate.recommendedFlashLoanProvider,
-          grossProfitUSDC,
-          flashLoanFeeUSDC: decisionItem.fees.flash,
-          gasCostUSDC: gasCostUSD,
-          platformFeeUSDC: +(grossProfitUSDC * 0.05).toFixed(2),
-          netProfitUSDC,
-          roiPercent: +((netProfitUSDC / loanAmount) * 100).toFixed(2),
-          executionLatencyMs: Math.floor(8 + Math.random() * 6),
-          mevProtection: `${primaryBuilder} [Header-Verified Merkle Proof & OFA-Sourced]`,
-          pqcSignature: "CRYSTALS-Kyber-1024 [Lattice Signed Vault]",
-          status: "CONFIRMED",
-          routeSummary: `${targetCandidate.buyExchange} -> ${targetCandidate.sellExchange} (${targetCandidate.chain})`,
-          executionNode: "google-cloud-europe-west2-vps",
-        };
-
         recordTradeInFirestore(executedTrade).catch(() => {});
         this.tradeCallbacks.forEach((cb) => cb(executedTrade, gasCostUSD, netProfitUSDC));
       }
 
+      if (typeof json.vaultSweepUSDC === "number") {
+        this.totalProtectedProfitsUSDC = +(this.totalProtectedProfitsUSDC + json.vaultSweepUSDC).toFixed(2);
+      }
+      if (typeof json.hotGasReserveAddedUSDC === "number") {
+        this.hotGasReserveUSDC = +(this.hotGasReserveUSDC + json.hotGasReserveAddedUSDC).toFixed(2);
+      }
       saveProfitVaultStateToFirestore(this.getVaultState()).catch(() => {});
-      setHasPaidFirstGas(true);
+      setHasPaidFirstGas(confirmedTrades.length > 0);
       this.notifyVaultUpdated();
 
       this.broadcastStatus(
-        `Simultaneous v5.0 Batch Confirmed (${uniqueChainBatch.length} chains)! Paid $${batchGasTotal.toFixed(2)} gas. +$${batchNetTotal.toLocaleString()} net profit locked into Protected Vault.`,
+        confirmedTrades.length > 0
+          ? `Verified On-Chain v5.0 Batch (${confirmedTrades.length} trades)! Paid $${batchGasTotal.toFixed(2)} gas. +$${batchNetTotal.toLocaleString()} net profit.`
+          : "No trades confirmed on-chain in this cycle.",
         true
       );
     } catch (err) {

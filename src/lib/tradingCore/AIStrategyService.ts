@@ -22,6 +22,7 @@ export class AIStrategyService {
   private geminiClient: GoogleGenAI | null = null;
   private liveSpotPrices: Record<string, number> = {};
   private liveChainProbes: Record<string, { latencyMs?: number; gasCostUSD?: number }> = {};
+  private scoreSeq = 0;
 
   constructor() {
     if (typeof process !== "undefined" && process.env?.GEMINI_API_KEY) {
@@ -132,8 +133,9 @@ export class AIStrategyService {
       skipReason = `Expected net profit ($${netProfitUSD.toLocaleString()}, ${netProfitPct.toFixed(2)}%) is below ${MIN_PROFIT_TARGET_PERCENT}% minimum threshold ($${minRequired.toLocaleString()} required).`;
     }
 
+    this.scoreSeq += 1;
     return {
-      opportunityId: `score-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      opportunityId: `score-${Date.now()}-${this.scoreSeq}`,
       profitabilityScore,
       gasEfficiencyScore,
       slippageScore,

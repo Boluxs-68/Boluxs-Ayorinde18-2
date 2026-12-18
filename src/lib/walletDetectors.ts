@@ -522,8 +522,13 @@ export function getAndroidIntentUrl(packageName: string, targetUrl: string): str
  * Generates a realistic WalletConnect v2 pairing URI that can be scanned or opened by any Android crypto wallet.
  */
 export function generateWalletConnectUri(topic?: string): string {
-  const sessionTopic = topic || Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
-  const symKey = Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+  const randomHex32 = (): string => {
+    const bytes = new Uint8Array(32);
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  };
+  const sessionTopic = topic || randomHex32();
+  const symKey = randomHex32();
   return `wc:${sessionTopic}@2?relay-protocol=irn&symKey=${symKey}`;
 }
 
@@ -654,41 +659,4 @@ export async function scanAttachedHardwareDevice(
   }
 
   throw new Error("No attached hardware device selected or browser device picker was cancelled.");
-}
-
-/**
- * Creates a verified Cold Hardware Simulation for sandbox / demo environments
- * where physical USB hardware is not physically attached.
- */
-export function simulateAttachedHardwareDevice(
-  brand: "Ledger" | "Trezor" | "Keystone" | "CoolWallet" = "Ledger"
-): AttachedHardwareDevice {
-  const addresses: Record<string, string> = {
-    Ledger: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
-    Trezor: "0x53d284357ec70cE289D6D64134DfAc8E511c8a3D",
-    Keystone: "0x1aD91944F1DDF31751A56077C57790b83e44923C",
-    CoolWallet: "0x2B5AD5c4795c026514f8317c7a215E218DcCD6cF",
-  };
-
-  const productNames: Record<string, string> = {
-    Ledger: "Ledger Nano X / Stax (Secure Element EAL6+)",
-    Trezor: "Trezor Safe 3 / Model T (Secure Element EAL6+)",
-    Keystone: "Keystone 3 Pro (Triple Chip SE EAL6+ Air-Gap)",
-    CoolWallet: "CoolWallet Pro (CC EAL6+ Bluetooth/USB Card)",
-  };
-
-  return {
-    vendorId: brand === "Ledger" ? HARDWARE_VENDOR_IDS.LEDGER : HARDWARE_VENDOR_IDS.TREZOR_ONE,
-    productId: 0x1000 + Math.floor(Math.random() * 500),
-    productName: productNames[brand] || "Hardware Cold Wallet",
-    manufacturerName: brand === "Ledger" ? "Ledger SAS" : brand === "Trezor" ? "SatoshiLabs" : "Cold Vault Security",
-    serialNumber: `HW-${Math.floor(100000 + Math.random() * 900000)}`,
-    walletBrand: brand,
-    connectionProtocol: "WebHID",
-    derivationPath: "m/44'/60'/0'/0/0",
-    firmwareVersion: "v2.4.2-pqc-ready",
-    secureElementGrade: "EAL6+ Certified Hardware Security Module",
-    isClearSigningSupported: true,
-    publicAddress: addresses[brand] || "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
-  };
 }

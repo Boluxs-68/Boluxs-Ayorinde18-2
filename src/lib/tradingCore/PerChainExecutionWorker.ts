@@ -30,8 +30,8 @@ export class PerChainExecutionWorker {
       status: "ACTIVE",
       concurrentTradesInFlight: 0,
       maxConcurrency: this.maxConcurrency,
-      lastBlockNumber: 19800000 + Math.floor(Math.random() * 50000),
-      gasPriceGwei: +(config.avgGasUSD * 2.5).toFixed(1),
+      lastBlockNumber: 0,
+      gasPriceGwei: 0,
       gasCostUSD: config.avgGasUSD,
       totalTradesExecuted: 0,
       totalVolumeUSD: 0,
@@ -91,7 +91,8 @@ export class PerChainExecutionWorker {
       );
     }
 
-    const tradeId = `trade-${this.chain}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const execStart = Date.now();
+    const tradeId = `trade-${this.chain}-${execStart}-${this.state.totalTradesExecuted + 1}`;
     let blockNumber = this.state.lastBlockNumber + 1;
     while (!mevBlockShield.acquireIntraBlockLock(this.chain, opp.pair, blockNumber, tradeId)) {
       blockNumber++;
@@ -152,7 +153,10 @@ export class PerChainExecutionWorker {
       nonce: this.state.totalTradesExecuted + 1,
     });
 
-    const txHash = `0x${Math.random().toString(16).slice(2)}${Math.random().toString(16).slice(2)}`;
+    const executionLatencyMs = Math.max(1, Date.now() - execStart);
+    const txHash = isSimulation
+      ? `0xsim_${kmsSig.signature.replace(/^0x/, "").slice(0, 60).padEnd(60, "0")}`
+      : "";
     this.state.lastBlockNumber = blockNumber;
 
     const sealedBundle = riskCheck.sealedBundle;
@@ -162,13 +166,16 @@ export class PerChainExecutionWorker {
       txHash,
       blockNumber,
       timestamp: new Date().toLocaleTimeString(),
-      status: "BORROWING",
+      status: isSimulation ? "CONFIRMED_ATOMIC" : "BORROWING",
       totalBorrowedUSD: opp.candidateUnitSizeUSD,
       netProfitUSD: opp.estimatedNetProfitUSD,
       roiPercent: opp.estimatedNetProfitPct,
       gasCostUSD: opp.breakdown.gasUSD,
-      executionLatencyMs: Math.floor(18 + Math.random() * 45),
-      providers: opp.providers.map((p) => ({ ...p, repaymentStatus: "PENDING" })),
+      executionLatencyMs,
+      providers: opp.providers.map((p) => ({
+        ...p,
+        repaymentStatus: isSimulation ? "REPAID_ATOMICALLY" : "PENDING",
+      })),
       mevProtectionRelay: this.state.activeRelay,
       pqcSignature: kmsSig.pqcKyberPayload,
       workerId: `worker-${this.chain.toLowerCase().replace(/\s+/g, "-")}`,
@@ -186,9 +193,6 @@ export class PerChainExecutionWorker {
         : undefined,
     };
 
-    this.activeTrades.set(tradeId, activeTrade);
-    this.state.concurrentTradesInFlight = this.activeTrades.size;
-
     const totalTradeFeesUSD = +(
       opp.breakdown.flashLoanFeesUSD +
       opp.breakdown.gasUSD +
@@ -197,62 +201,28 @@ export class PerChainExecutionWorker {
       opp.breakdown.mevProtectionUSD
     ).toFixed(2);
 
-    // Simulate multi-phase atomic execution (Borrowing -> Swapping -> Repaying atomically in same block)
     if (!isSimulation) {
-      // Async state progression
-      setTimeout(() => {
-        const t = this.activeTrades.get(tradeId);
-        if (t) t.status = "SWAPPING";
-      }, 350);
-
-      setTimeout(() => {
-        const t = this.activeTrades.get(tradeId);
-        if (t) {
-          t.status = "REPAYING";
-          t.providers.forEach((p) => (p.repaymentStatus = "REPAID_ATOMICALLY"));
-        }
-      }, 700);
-
-      setTimeout(() => {
-        const t = this.activeTrades.get(tradeId);
-        if (t) {
-          t.status = "CONFIRMED_ATOMIC";
-          this.state.totalTradesExecuted++;
-          this.state.totalVolumeUSD += t.totalBorrowedUSD;
-          this.state.totalNetProfitUSD += t.netProfitUSD;
-
-          // Post-trade reconciliation with principal-free gross profit & full fee deductions
-          riskEngine.postTradeReconcile(
-            t.tradeId,
-            this.chain,
-            t.totalBorrowedUSD,
-            t.netProfitUSD + totalTradeFeesUSD,
-            totalTradeFeesUSD,
-            true
-          );
-        }
-      }, 1200);
-
-      // Clean up from active map after a brief display buffer
-      setTimeout(() => {
-        this.activeTrades.delete(tradeId);
-        this.state.concurrentTradesInFlight = this.activeTrades.size;
-      }, 4500);
-    } else {
-      activeTrade.status = "CONFIRMED_ATOMIC";
-      activeTrade.providers.forEach((p) => (p.repaymentStatus = "REPAID_ATOMICALLY"));
-      riskEngine.postTradeReconcile(
-        activeTrade.tradeId,
-        this.chain,
-        activeTrade.totalBorrowedUSD,
-        activeTrade.netProfitUSD + totalTradeFeesUSD,
-        totalTradeFeesUSD,
-        true
+      throw new Error(
+        `[${this.chain} Worker] Fail-closed: Live mainnet execution requires real signed transactions and verified on-chain receipts via Cloud KMS or connected Web3 wallet.`
       );
-      setTimeout(() => {
-        this.activeTrades.delete(tradeId);
-        this.state.concurrentTradesInFlight = this.activeTrades.size;
-      }, 3000);
+    }
+
+    this.activeTrades.set(tradeId, activeTrade);
+    this.state.concurrentTradesInFlight = this.activeTrades.size;
+    riskEngine.postTradeReconcile(
+      activeTrade.tradeId,
+      this.chain,
+      activeTrade.totalBorrowedUSD,
+      activeTrade.netProfitUSD + totalTradeFeesUSD,
+      totalTradeFeesUSD,
+      true
+    );
+    const cleanupTimer = setTimeout(() => {
+      this.activeTrades.delete(tradeId);
+      this.state.concurrentTradesInFlight = this.activeTrades.size;
+    }, 3000);
+    if (typeof (cleanupTimer as any)?.unref === "function") {
+      (cleanupTimer as any).unref();
     }
 
     return activeTrade;

@@ -33,7 +33,7 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
   onClose,
   onTradeConfirmed,
   defaultLoanAmount,
-  walletBalanceUSDC = 64250,
+  walletBalanceUSDC = 0,
   onPayGasFromWallet,
 }) => {
   const [loanAmount, setLoanAmount] = useState<number>(
@@ -43,7 +43,7 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
   const [currentStep, setCurrentStep] = useState<number>(0);
   const [executedTrade, setExecutedTrade] = useState<ExecutedTrade | null>(null);
-  const [executionEnv, setExecutionEnv] = useState<ExecutionEnvironment>("FORK_SIMULATION");
+  const [executionEnv, setExecutionEnv] = useState<ExecutionEnvironment>("LIVE_MAINNET");
   const [liveRpcStatus, setLiveRpcStatus] = useState<LiveChainRPCStatus | null>(null);
   const [showCalldataPreview, setShowCalldataPreview] = useState<boolean>(false);
   const [executionError, setExecutionError] = useState<string | null>(null);
@@ -198,12 +198,7 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
       }
     }
 
-    // Rehearsal / Fork Simulation Mode (explicitly tagged SIMULATING; never emits unverified live mainnet claims)
-    const tradeId = `SIM-${Date.now()}`;
-    if (onPayGasFromWallet) {
-      onPayGasFromWallet(gasCost, tradeId, opportunity.chain);
-    }
-
+    // Dry-run call verification mode (never emits live balance credits or fake block heights)
     stepIntervalRef.current = setInterval(async () => {
       setCurrentStep((prev) => {
         if (prev < 5) {
@@ -213,7 +208,7 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
             clearInterval(stepIntervalRef.current);
             stepIntervalRef.current = null;
           }
-          const blockNum = liveRpcStatus?.blockNumber || 20689950;
+          const blockNum = liveRpcStatus?.blockNumber || 0;
           mainnetExecutionEngine
             .dispatchBundleToRelay(opportunity, loanAmount, "simulation")
             .then((simBundle) => {
@@ -221,7 +216,7 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
                 id: `sim-${Date.now().toString(36)}`,
                 txHash: simBundle.txHash,
                 blockNumber: blockNum,
-                timestamp: "Just now",
+                timestamp: "Dry-run only",
                 strategy: opportunity.strategy,
                 chain: opportunity.chain,
                 pair: opportunity.pair,
@@ -231,25 +226,24 @@ export const ExecutionModal: React.FC<ExecutionModalProps> = ({
                 flashLoanFeeUSDC: Math.round(flashLoanFee * 100) / 100,
                 gasCostUSDC: Math.round(gasCost * 100) / 100,
                 platformFeeUSDC: Math.round(platformFee * 100) / 100,
-                netProfitUSDC: Math.round(estimatedNetProfit * 100) / 100,
+                netProfitUSDC: 0,
                 roiPercent: Math.round((estimatedNetProfit / loanAmount) * 10000) / 100,
-                executionLatencyMs: liveRpcStatus?.latencyMs || 14,
-                mevProtection: "Sandboxed Fork Simulation Relay",
+                executionLatencyMs: liveRpcStatus?.latencyMs || 0,
+                mevProtection: "Dry-Run Relay Check (Not Broadcast On-Chain)",
                 pqcSignature: `Keccak-256 Digest (${simBundle.commitHash.slice(0, 14)}...)`,
                 status: "SIMULATING",
-                routeSummary: `${opportunity.buyExchange} -> ${opportunity.sellExchange} [${executionEnv} REHEARSAL]`,
+                routeSummary: `${opportunity.buyExchange} -> ${opportunity.sellExchange} [${executionEnv} DRY_RUN]`,
               };
               setExecutedTrade(newTrade);
-              gasOptimizer.recordTradeSavings(optGas);
-              onTradeConfirmed(newTrade);
+              // Do NOT mutate real wallet balances or deduct gas during dry-run checks
             })
             .catch((err) => {
-              setExecutionError(err?.message || "Simulation bundle check failed.");
+              setExecutionError(err?.message || "Dry-run bundle check failed.");
             });
           return 5;
         }
       });
-    }, 600);
+    }, 350);
   };
 
   return (

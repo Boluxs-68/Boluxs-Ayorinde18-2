@@ -341,7 +341,7 @@ export const MainnetSecurityModal: React.FC<MainnetSecurityModalProps> = ({
         body: JSON.stringify({
           chain: simChain,
           pair: simPair,
-          netProfit: forkSimResult?.netProfitUSD || 525,
+          netProfit: Number(forkSimResult?.netProfitUSD) || 0,
         }),
       });
       if (res.ok) {
@@ -658,7 +658,7 @@ export const MainnetSecurityModal: React.FC<MainnetSecurityModalProps> = ({
                       <div className="space-y-1 text-xs font-mono bg-black/30 p-2 rounded-lg border border-white/5">
                         <div className="flex justify-between text-gray-400">
                           <span>Block Height:</span>
-                          <span className="text-gray-200">#{(node.blockHeight ?? 20689410).toLocaleString()}</span>
+                          <span className="text-gray-200">{node.blockHeight ? `#${node.blockHeight.toLocaleString()}` : "—"}</span>
                         </div>
                         <div className="flex justify-between text-gray-400">
                           <span>Gas (Gwei):</span>

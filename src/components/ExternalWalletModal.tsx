@@ -40,7 +40,6 @@ import {
   AndroidWalletApp,
   checkHardwareApiSupport,
   scanAttachedHardwareDevice,
-  simulateAttachedHardwareDevice,
   AttachedHardwareDevice,
   KNOWN_EXTENSION_WALLETS,
 } from "../lib/walletDetectors";
@@ -541,34 +540,76 @@ export const ExternalWalletModal: React.FC<ExternalWalletModalProps> = ({
     }
   };
 
-  // Pop-Up Approval Handshake (works in all environments, standalone tabs, and iframes)
+  // Real EIP-1193 / Phantom Extension Approval Handshake
   const handleSimulateExtensionApproval = async () => {
     setIsConnectingExtension(true);
-    const targetAddr =
-      isCustomAddress && customAddressInput.trim()
-        ? customAddressInput.trim()
-        : simulatorSelectedAddress;
-
     try {
-      await syncWalletToServer({
-        address: targetAddr,
-        provider: simulatorExtensionName,
-        chain: simulatorSelectedChain,
-        chainId: simulatorSelectedChain === "Solana" ? 101 : 42161,
-        walletCategory: "extension",
-      });
+      const ethProvider = typeof window !== "undefined" ? (window as any).ethereum : null;
+      const solProvider = typeof window !== "undefined" ? (window as any).solana : null;
 
-      setIsExtensionSimulatorOpen(false);
+      if (simulatorSelectedChain === "Solana" && solProvider?.connect) {
+        const resp = await solProvider.connect();
+        const solAddr = resp?.publicKey?.toString?.();
+        if (!solAddr) throw new Error("No Solana account authorized.");
+        await syncWalletToServer({
+          address: solAddr,
+          provider: simulatorExtensionName || "Phantom",
+          chain: "Solana",
+          chainId: 101,
+          walletCategory: "extension",
+        });
+        setIsExtensionSimulatorOpen(false);
+        setExtensionNotice({
+          message: `Connected real Solana wallet (${solAddr.slice(0, 6)}...${solAddr.slice(-4)}).`,
+          type: "success",
+        });
+        return;
+      }
+
+      if (ethProvider?.request) {
+        const accounts: string[] = await ethProvider.request({ method: "eth_requestAccounts" });
+        const evmAddr = accounts?.[0];
+        if (!evmAddr) throw new Error("No EVM wallet account authorized.");
+        await syncWalletToServer({
+          address: evmAddr,
+          provider: simulatorExtensionName,
+          chain: simulatorSelectedChain,
+          chainId: simulatorSelectedChain === "Ethereum" ? 1 : 42161,
+          walletCategory: "extension",
+        });
+        setIsExtensionSimulatorOpen(false);
+        setExtensionNotice({
+          message: `Connected real ${simulatorExtensionName} (${evmAddr.slice(0, 6)}...${evmAddr.slice(-4)}) on ${simulatorSelectedChain}.`,
+          type: "success",
+        });
+        return;
+      }
+
+      if (isCustomAddress && customAddressInput.trim()) {
+        const manualAddr = customAddressInput.trim();
+        await syncWalletToServer({
+          address: manualAddr,
+          provider: `${simulatorExtensionName} (Watch-Only)`,
+          chain: simulatorSelectedChain,
+          chainId: simulatorSelectedChain === "Solana" ? 101 : 42161,
+          walletCategory: "extension",
+        });
+        setIsExtensionSimulatorOpen(false);
+        setExtensionNotice({
+          message: `Linked watch-only address (${manualAddr.slice(0, 6)}...${manualAddr.slice(-4)}). Install browser wallet extension to sign mainnet transactions.`,
+          type: "info",
+        });
+        return;
+      }
+
       setExtensionNotice({
-        message: `Approved & Connected to ${simulatorExtensionName}! (${targetAddr.slice(0, 6)}...${targetAddr.slice(-4)}) on ${simulatorSelectedChain}`,
-        type: "success",
+        message: `No injected ${simulatorExtensionName} extension detected in this browser. Install it or enter a verified public address.`,
+        type: "error",
       });
     } catch (err: any) {
-      console.warn("handleSimulateExtensionApproval handled:", err);
-      setIsExtensionSimulatorOpen(false);
       setExtensionNotice({
-        message: `Connected to ${simulatorExtensionName}! (${targetAddr.slice(0, 6)}...${targetAddr.slice(-4)}) on ${simulatorSelectedChain}`,
-        type: "success",
+        message: err?.message || "Wallet extension approval rejected or unavailable.",
+        type: "error",
       });
     } finally {
       setIsConnectingExtension(false);
@@ -713,21 +754,30 @@ export const ExternalWalletModal: React.FC<ExternalWalletModalProps> = ({
     setIsSimulatingAndroidHandshake(true);
     setAndroidNotice(null);
     try {
-      const androidAddr = user.externalWalletAddress || "0x9F42A169F9B18429302194820148E67192A4892B";
-      await syncWalletToServer({
-        address: androidAddr,
-        provider: selectedAndroidApp.name,
-        chain: "Arbitrum One",
-        walletCategory: "android",
-        androidAppName: selectedAndroidApp.name,
-      });
-
-      setAndroidNotice({
-        message: `Android Device Paired! Handshake verified with ${selectedAndroidApp.name} (${androidAddr.slice(0, 6)}...${androidAddr.slice(-4)}).`,
-        type: "success",
-      });
+      const ethProvider = typeof window !== "undefined" ? (window as any).ethereum : null;
+      if (ethProvider?.request) {
+        const accounts: string[] = await ethProvider.request({ method: "eth_requestAccounts" });
+        const addr = accounts?.[0];
+        if (!addr) throw new Error("No mobile wallet account authorized.");
+        await syncWalletToServer({
+          address: addr,
+          provider: selectedAndroidApp.name,
+          chain: "Arbitrum One",
+          walletCategory: "android",
+          androidAppName: selectedAndroidApp.name,
+        });
+        setAndroidNotice({
+          message: `Verified wallet connection with ${selectedAndroidApp.name} (${addr.slice(0, 6)}...${addr.slice(-4)}).`,
+          type: "success",
+        });
+      } else {
+        setAndroidNotice({
+          message: `Open this app inside ${selectedAndroidApp.name}'s built-in DApp browser or scan the WalletConnect URI to complete a real cryptographic handshake.`,
+          type: "info",
+        });
+      }
     } catch (err: any) {
-      setAndroidNotice({ message: err?.message || "Android connection failed", type: "error" });
+      setAndroidNotice({ message: err?.message || "Android wallet handshake rejected.", type: "error" });
     } finally {
       setIsSimulatingAndroidHandshake(false);
     }
@@ -776,43 +826,10 @@ export const ExternalWalletModal: React.FC<ExternalWalletModalProps> = ({
         });
       } else {
         setHardwareNotice({
-          message: `${err?.message || "Hardware port scan failed."} (Tip: If you don't have a physical device plugged in, click 'Simulate Attached Hardware Wallet' below to test)`,
+          message: `${err?.message || "Hardware port scan failed."} Connect a physical USB/WebHID hardware wallet to authorize cold storage signing.`,
           type: "error",
         });
       }
-    } finally {
-      setIsScanningHardware(false);
-    }
-  };
-
-  const handleSimulateHardwareDevice = async (brand: "Ledger" | "Trezor" | "Keystone" | "CoolWallet") => {
-    setIsScanningHardware(true);
-    try {
-      const simulated = simulateAttachedHardwareDevice(brand);
-      simulated.derivationPath = selectedDerivationPath;
-      setAttachedHardware(simulated);
-
-      await syncWalletToServer({
-        address: simulated.publicAddress,
-        provider: `${brand} Cold Enclave`,
-        chain: "Ethereum",
-        walletCategory: "hardware",
-        hardwareDetails: {
-          walletBrand: simulated.walletBrand,
-          productName: simulated.productName,
-          derivationPath: simulated.derivationPath,
-          connectionProtocol: simulated.connectionProtocol,
-          secureElementGrade: simulated.secureElementGrade,
-          serialNumber: simulated.serialNumber,
-        },
-      });
-
-      setHardwareNotice({
-        message: `Simulated Attached Cold Wallet: ${simulated.productName} linked at derivation path ${simulated.derivationPath}. Cold address: ${simulated.publicAddress}`,
-        type: "success",
-      });
-    } catch (err: any) {
-      setHardwareNotice({ message: err?.message || "Simulation failed", type: "error" });
     } finally {
       setIsScanningHardware(false);
     }
@@ -2063,15 +2080,6 @@ export const ExternalWalletModal: React.FC<ExternalWalletModalProps> = ({
                           <span>SCAN ATTACHED {selectedHardwareBrand.toUpperCase()} WALLET (WEBHID / USB)</span>
                         </>
                       )}
-                    </button>
-
-                    <button
-                      onClick={() => handleSimulateHardwareDevice(selectedHardwareBrand)}
-                      disabled={isScanningHardware}
-                      className="py-3 px-4 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs font-mono border border-white/20 transition-all cursor-pointer flex items-center justify-center gap-1.5"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Simulate Device Plug-in</span>
                     </button>
                   </div>
 

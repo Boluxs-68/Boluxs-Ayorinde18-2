@@ -20,8 +20,9 @@ import {
   Lock,
   Download,
 } from "lucide-react";
-import { MainnetDeploymentStatus, MainnetChainReadiness, MainnetPreflightCheck, BootChecklistState } from "../types";
+import { MainnetDeploymentStatus, MainnetChainReadiness, MainnetPreflightCheck, BootChecklistState, Blockchain } from "../types";
 import { getSessionToken } from "../lib/authSession";
+import { mainnetExecutionEngine, VERIFIED_MAINNET_CONTRACTS } from "../lib/mainnetExecution";
 
 interface MainnetDeploymentModalProps {
   isOpen: boolean;
@@ -45,6 +46,7 @@ export const MainnetDeploymentModal: React.FC<MainnetDeploymentModalProps> = ({
   const [actionNotice, setActionNotice] = useState<{ text: string; tone: "ok" | "warn" | "err" } | null>(null);
   const [simulatingCall, setSimulatingCall] = useState<boolean>(false);
   const [simOutput, setSimOutput] = useState<string | null>(null);
+  const [deployingChain, setDeployingChain] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -179,6 +181,55 @@ export const MainnetDeploymentModal: React.FC<MainnetDeploymentModalProps> = ({
       setSimOutput(`Simulation failed: ${err?.message || "Network error"}`);
     } finally {
       setSimulatingCall(false);
+    }
+  };
+
+  const handleDeployRouterForChain = async (chainName: string) => {
+    const ethProvider = typeof window !== "undefined" ? (window as any).ethereum : null;
+    if (!ethProvider?.request) {
+      showNotice("Connect an EIP-1193 wallet (MetaMask, Rabby, Coinbase) to deploy MultiProviderFlashLoanRouter.sol.", "warn");
+      return;
+    }
+    if (chainName === "Solana") {
+      showNotice("Solana Anchor program requires `anchor deploy --provider.cluster mainnet` and setting SOLANA_FLASH_LOAN_PROGRAM_ID.", "warn");
+      return;
+    }
+    try {
+      setDeployingChain(chainName);
+      const accounts: string[] = await ethProvider.request({ method: "eth_requestAccounts" });
+      const deployer = accounts?.[0];
+      if (!deployer) {
+        showNotice("No wallet account authorized for contract deployment.", "err");
+        return;
+      }
+      const artifactsRes = await mainnetExecutionEngine.fetchCompiledArtifacts();
+      const routerArtifact = artifactsRes?.artifacts?.MultiProviderFlashLoanRouter || artifactsRes?.MultiProviderFlashLoanRouter;
+      if (!routerArtifact?.abi || !routerArtifact?.bytecode) {
+        showNotice("Compiled MultiProviderFlashLoanRouter artifact unavailable from /api/contracts/compile.", "err");
+        return;
+      }
+      const contracts = VERIFIED_MAINNET_CONTRACTS[chainName as Blockchain] || VERIFIED_MAINNET_CONTRACTS["Ethereum"];
+      const aavePool = contracts.find((c) => c.protocol.toLowerCase().includes("aave"))?.address || contracts[0]?.address || "0x0000000000000000000000000000000000000000";
+      const balancerVault = contracts.find((c) => c.protocol.toLowerCase().includes("balancer"))?.address || "0xBA12222222228d8Ba445958a75a0704d566BF2C8";
+      const result = await mainnetExecutionEngine.deployRouterContractViaWallet(
+        ethProvider,
+        deployer,
+        chainName as Blockchain,
+        routerArtifact,
+        aavePool,
+        balancerVault,
+        150
+      );
+      if (result.success && result.contractAddress) {
+        showNotice(`Deployed & verified router on ${chainName}: ${result.contractAddress} (Tx: ${result.txHash?.slice(0, 10)}...)`, "ok");
+        await fetchDeploymentStatus();
+      } else {
+        showNotice(`Deployment failed on ${chainName}: ${result.error || "Unknown error"}`, "err");
+      }
+    } catch (err: any) {
+      showNotice(`Deployment error on ${chainName}: ${err?.message || "Wallet rejected"}`, "err");
+    } finally {
+      setDeployingChain(null);
     }
   };
 
@@ -744,8 +795,18 @@ export const MainnetDeploymentModal: React.FC<MainnetDeploymentModalProps> = ({
                             {c.customRouterBytecodeVerified ? "DEPLOYED & VERIFIED" : "NOT DEPLOYED"}
                           </span>
                         </td>
-                        <td className="p-3.5 text-gray-400 truncate max-w-[160px]">{c.contractRouterAddress}</td>
-                        <td className="p-3.5 text-right">
+                        <td className="p-3.5 text-gray-400 truncate max-w-[160px]">{c.contractRouterAddress || "—"}</td>
+                        <td className="p-3.5 text-right flex items-center justify-end gap-2">
+                          {c.chain !== "Solana" && !c.customRouterBytecodeVerified && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeployRouterForChain(c.chain)}
+                              disabled={deployingChain === c.chain}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-300 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              {deployingChain === c.chain ? "Deploying..." : "Deploy Router"}
+                            </button>
+                          )}
                           <a href={c.explorerUrl} target="_blank" rel="noreferrer" className="text-cyan-400 hover:text-cyan-300">
                             Explorer <ExternalLink className="w-3 h-3 inline ml-1" />
                           </a>

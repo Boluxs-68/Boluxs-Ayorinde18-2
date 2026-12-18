@@ -83,7 +83,7 @@ export const MevDecisionStream: React.FC<MevDecisionStreamProps> = ({
           : opportunities;
       const newRecords: DecisionRecord[] = [];
       for (const opp of pool.slice(0, 10)) {
-        const quoteAge = Math.floor(60 + Math.random() * 220);
+        const quoteAge = 80;
         const record = mevAwareAgent.evaluateOpportunity(opp, quoteAge);
         newRecords.push(record);
       }

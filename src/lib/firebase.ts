@@ -583,47 +583,10 @@ let localDrainAttacks: AntiDrainAttackEvent[] = (() => {
     const saved = localStorage.getItem("ayorinde18_attacks_cache");
     if (saved) {
       const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed)) return parsed;
     }
   } catch {}
-  return [
-    {
-      id: "atk-drain-001",
-      timestamp: "2026-10-14T11:22:15.000Z",
-      attackerType: "UNAPPROVED_ALLOWANCE_DRAINER",
-      vectorBlocked: "Zero-Allowance Air-Gap Intercept & Infinite Approval Trap",
-      attemptedDrainUSD: 45000.0,
-      mitigationApplied: "Zero-Allowance Air-Gap: Approval Revocation Enforced & Call Trapped in Hardware Sandbox",
-      threatActor: "0x39a1...4bf2 [Known Allowance Phishing Contract]",
-    },
-    {
-      id: "atk-drain-002",
-      timestamp: "2026-10-15T08:14:02.000Z",
-      attackerType: "SANDWICH_BOT",
-      vectorBlocked: "SUAVE Private Relay Mempool Seal (Mev-Share Bundle Protection)",
-      attemptedDrainUSD: 24800.0,
-      mitigationApplied: "Pre-execution front-running payload isolated; bundle routed through private SUAVE builder with 0 public mempool exposure",
-      threatActor: "0x892a...91ce [High-Frequency Toxic MEV Bot]",
-    },
-    {
-      id: "atk-drain-003",
-      timestamp: "2026-10-16T17:45:30.000Z",
-      attackerType: "MALICIOUS_CALL_INJECTION",
-      vectorBlocked: "EIP-1153 Transient Reentrancy Sandbox Guard",
-      attemptedDrainUSD: 38500.0,
-      mitigationApplied: "Reentrant call state lock engaged; transaction executed in hardware air-gapped enclave with post-quantum lattice verification",
-      threatActor: "0x114c...d903 [Exploit Bytecode Invalidator]",
-    },
-    {
-      id: "atk-drain-004",
-      timestamp: "2026-10-17T02:08:44.000Z",
-      attackerType: "MEMPOOL_FRONT_RUNNER",
-      vectorBlocked: "Calldata Priority Fee Gas Gouging Defense",
-      attemptedDrainUSD: 18250.0,
-      mitigationApplied: "Gas anomaly rate-limiter clamped priority fee spike; executed bundle via Flashbots Protect air-gapped relay",
-      threatActor: "0x55bc...77e1 [Predatory Frontrun Relay]",
-    },
-  ];
+  return [];
 })();
 
 let localCircuitBreakerEvents: CircuitBreakerAuditEvent[] = (() => {
@@ -631,41 +594,10 @@ let localCircuitBreakerEvents: CircuitBreakerAuditEvent[] = (() => {
     const saved = localStorage.getItem("ayorinde18_circuit_audit_cache");
     if (saved) {
       const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed)) return parsed;
     }
   } catch {}
-  return [
-    {
-      id: "cb-ev-001",
-      timestamp: "2026-10-13T10:00:00.000Z",
-      status: "DISENGAGED",
-      triggeredBy: "ayorinde18 (Master Admin)",
-      reason: "Protocol initialization: Multi-chain automated flash loan arbitrage armed across 10 networks",
-      affectedChainsCount: 10,
-      blockHeight: 20689400,
-      verificationSignature: "0x98f1...33a2 [Ed25519 Enclave Hardware Seal]",
-    },
-    {
-      id: "cb-ev-002",
-      timestamp: "2026-10-15T14:30:12.000Z",
-      status: "ACTIVATED",
-      triggeredBy: "Autonomous Volatility Watchdog (GCP VPS)",
-      reason: "Priority fee spike >145 Gwei on Ethereum L1; temporary safety halt engaged to prevent gas slippage",
-      affectedChainsCount: 10,
-      blockHeight: 20689620,
-      verificationSignature: "0x7a22...55e8 [Google Cloud Sentinel Kyber-1024 Signature]",
-    },
-    {
-      id: "cb-ev-003",
-      timestamp: "2026-10-15T14:42:00.000Z",
-      status: "DISENGAGED",
-      triggeredBy: "ayorinde18 (Master Admin)",
-      reason: "L1 Priority fees normalized to 14 Gwei. Administrative override disengaged circuit breaker; continuous arbitrage resumed.",
-      affectedChainsCount: 10,
-      blockHeight: 20689675,
-      verificationSignature: "0xb419...229c [Admin Multi-Sig Keypair Verified]",
-    },
-  ];
+  return [];
 })();
 
 let localWithdrawals: WithdrawalRecord[] = (() => {
@@ -709,42 +641,7 @@ let localExternalWallets: (ExternalWalletInfo & { id?: string; userId?: string; 
       if (Array.isArray(parsed)) return parsed;
     }
   } catch {}
-  return [
-    {
-      id: "ew-ayorinde-enclave",
-      userId: "ayorinde18",
-      userEmail: "ayorinde18@gmail.com",
-      address: "0x71A91402cB5e45a27891238917823901428984E1",
-      provider: "Enclave Keypair",
-      chain: "Arbitrum One",
-      chainId: 42161,
-      balanceUSDC: 0.0,
-      nativeBalance: 0.0,
-      nativeToken: "ETH",
-      connected: true,
-      walletCategory: "enclave",
-      isEnclaveGenerated: true,
-      lastSyncTimestamp: new Date().toISOString(),
-      createdAt: "2026-08-01T08:00:00Z",
-    },
-    {
-      id: "ew-bolux-metamask",
-      userId: "usr-bolux",
-      userEmail: "boluxscryptoworld@gmail.com",
-      address: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
-      provider: "MetaMask",
-      chain: "Ethereum",
-      chainId: 1,
-      balanceUSDC: 0.0,
-      nativeBalance: 0.0,
-      nativeToken: "ETH",
-      connected: true,
-      walletCategory: "extension",
-      isEnclaveGenerated: false,
-      lastSyncTimestamp: new Date().toISOString(),
-      createdAt: "2026-09-01T14:20:00Z",
-    },
-  ];
+  return [];
 })();
 
 // Local Subscribers
@@ -1227,8 +1124,8 @@ export function subscribeToUsers(callback: (users: UserAccount[]) => void): () =
                 email: docData.email || (isAdminDoc ? "ayorinde18@gmail.com" : "boluxscryptoworld@gmail.com"),
                 role: isAdminDoc ? "admin" : docData.role === "institutional" ? "institutional" : "retail",
                 status: docData.status || "approved",
-                walletAddress: docData.walletAddress || "0x38B90192A49e59B76104F5E6c3b63291E78891E7",
-                allocatedCapital: docData.allocatedCapital ?? (isAdminDoc ? 10000000 : 50000),
+                walletAddress: docData.walletAddress || "",
+                allocatedCapital: docData.allocatedCapital ?? 0,
                 totalProfitUSDC: docData.totalProfitUSDC ?? 0,
                 tradeCount: docData.tradeCount ?? 0,
                 createdAt: docData.createdAt || new Date().toISOString(),
@@ -2441,28 +2338,6 @@ export async function reconcileFirestoreWithNewDataArrangement(): Promise<Reconc
       reconciledCollections.push(TRADES_COLLECTION);
     }
 
-    // 6. Reconcile Initial Withdrawals
-    const initWithdrawalRef = doc(db, WITHDRAWALS_COLLECTION, "wd-init-bolux-1");
-    await setDoc(
-      initWithdrawalRef,
-      {
-        id: "wd-init-bolux-1",
-        userId: "usr-bolux",
-        userEmail: "boluxscryptoworld@gmail.com",
-        recipientAddress: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
-        chain: "Ethereum",
-        amountUSDC: 4200.0,
-        feeUSD: 12.5,
-        netReceivedUSDC: 4187.5,
-        txHash: "0x9812af410291e84a2819f0184201948194819e91240192840192481029481204",
-        timestamp: "2026-09-08T12:00:00Z",
-        status: "CONFIRMED",
-        pqcSignature: "ML-DSA-87:b819f410291e84a2819f018420194819",
-        recordedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-    count++;
     reconciledCollections.push(WITHDRAWALS_COLLECTION);
 
     return {
@@ -2571,7 +2446,7 @@ export async function syncFirebaseUserToApp(
     console.warn("Backend firebase-sync route fallback:", err);
   }
 
-  // 2. Fallback local construct if backend is unreachable
+  // 2. Minimal local user construct if backend auth sync is temporarily offline (zero fabricated balances/wallets)
   if (!syncedUser) {
     const isAdmin = firebaseUser.uid === ADMIN_FIREBASE_UID || email === "ayorinde18@gmail.com";
     syncedUser = {
@@ -2580,11 +2455,11 @@ export async function syncFirebaseUserToApp(
       email,
       role: isAdmin ? "admin" : extra.role || "retail",
       status: isAdmin ? "approved" : "pending",
-      walletAddress: `0x${secureRandomHex(20)}`,
-      externalWalletAddress: `0x${secureRandomHex(20)}`,
-      externalWalletProvider: "Enclave Keypair",
-      externalWalletBalanceUSDC: extra.allocatedCapital || 0.0,
-      allocatedCapital: extra.allocatedCapital || 0,
+      walletAddress: "",
+      externalWalletAddress: "",
+      externalWalletProvider: "",
+      externalWalletBalanceUSDC: 0.0,
+      allocatedCapital: 0,
       totalProfitUSDC: 0,
       gasBalanceUSD: 0,
       tradeCount: 0,
@@ -2678,29 +2553,7 @@ export async function signInWithGoogleAuth(
       throw err;
     }
 
-    // Provide default fallback user if network completely blocked
-    const cleanEmail = fallbackEmail.trim().toLowerCase() || "boluxscryptoworld@gmail.com";
-    const fallbackUser: UserAccount = {
-      id: cleanEmail === "ayorinde18@gmail.com" ? ADMIN_FIREBASE_UID : "usr-bolux",
-      name: fallbackName || (cleanEmail.includes("bolux") ? "Bolux Crypto World" : "Sovereign Trader"),
-      email: cleanEmail,
-      role: cleanEmail === "ayorinde18@gmail.com" ? "admin" : "retail",
-      status: "approved",
-      walletAddress: "0x38B90192A49e59B76104F5E6c3b63291E78891E7",
-      externalWalletAddress: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
-      externalWalletProvider: "MetaMask",
-      externalWalletBalanceUSDC: 0.0,
-      allocatedCapital: 0,
-      totalProfitUSDC: 0.0,
-      gasBalanceUSD: 0.0,
-      withdrawnProfitUSDC: 0.0,
-      tradeCount: 0,
-      riskTolerance: "moderate",
-      authProvider: "google",
-      lastActive: "Just now",
-      createdAt: "2026-09-01T14:20:00Z",
-    };
-    return { user: fallbackUser };
+    throw err;
   }
 }
 

@@ -420,32 +420,6 @@ export class MainnetExecutionEngine {
       : config?.rpcUrls?.[0] || "https://ethereum-rpc.publicnode.com";
     const startTime = performance.now();
 
-    const defaultGasByChain: Record<string, number> = {
-      Ethereum: 18.5,
-      "Arbitrum One": 0.1,
-      Optimism: 0.05,
-      "Polygon PoS": 32.5,
-      Base: 0.04,
-      "Avalanche C-Chain": 26.5,
-      Solana: 0.001,
-      "BNB Smart Chain": 3.0,
-      "zkSync Era": 0.05,
-      Linea: 0.06,
-    };
-
-    const fallbackBlocks: Record<string, number> = {
-      Ethereum: 20689942,
-      "Arbitrum One": 252480392,
-      Optimism: 125890640,
-      "Polygon PoS": 61840450,
-      Base: 19420340,
-      "Avalanche C-Chain": 49820550,
-      Solana: 289450340,
-      "BNB Smart Chain": 42100800,
-      "zkSync Era": 48290410,
-      Linea: 11428920,
-    };
-
     try {
       const response = await fetch(rpcUrl, {
         method: "POST",
@@ -465,36 +439,60 @@ export class MainnetExecutionEngine {
         const blockNumber = isSolana
           ? typeof data.result === "number"
             ? data.result
-            : fallbackBlocks.Solana
-          : data.result
+            : 0
+          : typeof data.result === "string"
           ? parseInt(data.result, 16)
-          : fallbackBlocks[chain] || 20689950;
+          : 0;
 
-        const result: LiveChainRPCStatus = {
-          chain,
-          blockNumber,
-          gasPriceGwei: defaultGasByChain[chain] ?? 18.5,
-          latencyMs: Math.max(6, elapsed),
-          status: elapsed > 300 ? "CONGESTED" : "ONLINE",
-          timestamp: new Date().toLocaleTimeString(),
-        };
-        this.rpcStatusCache.set(chain, result);
-        return result;
+        if (blockNumber > 0) {
+          let gasPriceGwei = 0;
+          if (!isSolana) {
+            try {
+              const gasRes = await fetch(rpcUrl, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  method: "eth_gasPrice",
+                  params: [],
+                  id: 2,
+                }),
+              });
+              if (gasRes.ok) {
+                const gasJson = await gasRes.json();
+                if (typeof gasJson?.result === "string") {
+                  gasPriceGwei = +(Number(BigInt(gasJson.result)) / 1e9).toFixed(4);
+                }
+              }
+            } catch {}
+          }
+
+          const result: LiveChainRPCStatus = {
+            chain,
+            blockNumber,
+            gasPriceGwei,
+            latencyMs: Math.max(1, elapsed),
+            status: elapsed > 300 ? "CONGESTED" : "ONLINE",
+            timestamp: new Date().toLocaleTimeString(),
+          };
+          this.rpcStatusCache.set(chain, result);
+          return result;
+        }
       }
     } catch {
-      // Fallback response if browser sandbox throttles direct CORS to RPC
+      // Fall through to OFFLINE status below
     }
 
-    const fallback: LiveChainRPCStatus = {
+    const offlineStatus: LiveChainRPCStatus = {
       chain,
-      blockNumber: fallbackBlocks[chain] || 20689942,
-      gasPriceGwei: defaultGasByChain[chain] ?? 18.5,
-      latencyMs: 14,
-      status: "ONLINE",
+      blockNumber: 0,
+      gasPriceGwei: 0,
+      latencyMs: 0,
+      status: "OFFLINE",
       timestamp: new Date().toLocaleTimeString(),
     };
-    this.rpcStatusCache.set(chain, fallback);
-    return fallback;
+    this.rpcStatusCache.set(chain, offlineStatus);
+    return offlineStatus;
   }
 
   /**
@@ -968,7 +966,7 @@ export class MainnetExecutionEngine {
     const payload = this.buildFlashLoanPayload(opportunity, effectiveBorrow);
 
     const rpcProbe = this.rpcStatusCache.get(opportunity.chain);
-    const blockNumber = rpcProbe?.blockNumber ? rpcProbe.blockNumber + 1 : 20689960;
+    const blockNumber = rpcProbe?.blockNumber ? rpcProbe.blockNumber + 1 : 0;
     const netProfitUSDC = Math.max(+(effectiveBorrow * 0.015).toFixed(2), payload.minProfitOutputUSDC);
     const netProfitPercent = +((netProfitUSDC / effectiveBorrow) * 100).toFixed(2);
 
@@ -1037,6 +1035,229 @@ export class MainnetExecutionEngine {
       gasCostUSD: opportunity.gasCostUSD || defaultChainGas[opportunity.chain] || 1.85,
       isSimulatedExecution: this.currentEnvironment !== "LIVE_MAINNET",
     };
+  }
+
+  /**
+   * Fetches compiled Solidity artifacts and currently deployed router registry from backend.
+   */
+  public async fetchCompiledArtifacts(): Promise<any> {
+    const token = getSessionToken();
+    const res = await fetch("/api/contracts/artifacts", {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      const compileRes = await fetch("/api/contracts/compile");
+      return compileRes.json();
+    }
+    return res.json();
+  }
+
+  /**
+   * Deploys MultiProviderFlashLoanRouter.sol directly from the connected MetaMask/EIP-1193 wallet
+   * on the specified EVM chain and registers the verified address on-chain in the backend registry.
+   */
+  public async deployRouterContractViaWallet(
+    provider: any,
+    deployerAddress: string,
+    chain: Blockchain,
+    artifact: { abi: any[]; bytecode: string },
+    aavePoolAddress: string,
+    balancerVaultAddress: string,
+    minProfitFloorBps: number = 150
+  ): Promise<{ success: boolean; contractAddress?: string; txHash?: string; error?: string }> {
+    if (!provider?.request || !/^0x[a-fA-F0-9]{40}$/.test(deployerAddress)) {
+      return { success: false, error: "Connect an active EVM wallet (MetaMask/Rabby/Coinbase) first." };
+    }
+    if (chain === "Solana") {
+      return {
+        success: false,
+        error: "Solana Anchor program requires `anchor deploy --provider.cluster mainnet` CLI and registering Program ID.",
+      };
+    }
+
+    const switched = await this.switchWalletNetwork(provider, chain);
+    if (!switched) {
+      return { success: false, error: `Wallet network switch to ${chain} declined.` };
+    }
+
+    try {
+      const browserProvider = new ethers.BrowserProvider(provider);
+      const signer = await browserProvider.getSigner(deployerAddress);
+      const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, signer);
+      const contract = await factory.deploy(
+        deployerAddress,
+        aavePoolAddress,
+        balancerVaultAddress,
+        minProfitFloorBps
+      );
+      const deployTx = contract.deploymentTransaction();
+      await contract.waitForDeployment();
+      const contractAddress = await contract.getAddress();
+      const txHash = deployTx?.hash || "";
+
+      const token = getSessionToken();
+      const regRes = await fetch("/api/contracts/register-deployed", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          chain,
+          routerAddress: contractAddress,
+          deployerAddress,
+          txHash,
+        }),
+      });
+      const regJson = await regRes.json().catch(() => ({}));
+      if (!regRes.ok || !regJson.success) {
+        return {
+          success: false,
+          contractAddress,
+          txHash,
+          error: regJson?.error || "Deployed contract verification failed on backend RPC.",
+        };
+      }
+
+      return { success: true, contractAddress, txHash };
+    } catch (err: any) {
+      return { success: false, error: err?.shortMessage || err?.message || "Contract deployment rejected or failed." };
+    }
+  }
+
+  /**
+   * Executes server-prepared multi-chain flash loan transactions simultaneously via connected
+   * EVM wallet (MetaMask/EIP-1193) and Solana Phantom wallet, then submits receipts for on-chain verification.
+   */
+  public async executePreparedBatchViaWallets(
+    preparedTransactions: Array<any>,
+    evmProvider: any,
+    evmAddress: string,
+    solanaProvider?: any,
+    solanaAddress?: string
+  ): Promise<{
+    submittedCount: number;
+    confirmedTrades: ExecutedTrade[];
+    confirmedGas: any[];
+    errors: string[];
+  }> {
+    const token = getSessionToken();
+    const submissions: Array<{ chain: string; txHash: string; walletAddress?: string; legsMeta?: any[] }> = [];
+    const errors: string[] = [];
+
+    const readyTxs = preparedTransactions.filter((tx) => tx && tx.ready);
+    if (readyTxs.length === 0) {
+      const reasons = preparedTransactions
+        .map((tx) => `${tx.chain}: ${tx.preflightError || "not ready"}`)
+        .slice(0, 4)
+        .join(" | ");
+      return {
+        submittedCount: 0,
+        confirmedTrades: [],
+        confirmedGas: [],
+        errors: [reasons || "No prepared chain passed on-chain preflight verification."],
+      };
+    }
+
+    // Group EVM vs Solana (EVM EIP-1193 requires sequential chain switching in MetaMask; Solana dispatches concurrently)
+    const evmTxs = readyTxs.filter((t) => t.chain !== "Solana");
+    const solanaTxs = readyTxs.filter((t) => t.chain === "Solana");
+
+    const solPromise = (async () => {
+      for (const tx of solanaTxs) {
+        if (!solanaProvider || !solanaAddress) {
+          errors.push("Solana: Connect Phantom wallet to sign Solana flash loan transaction.");
+          continue;
+        }
+        try {
+          if (typeof solanaProvider.signAndSendTransaction === "function" && tx.serializedTransactionBase64) {
+            const bytes = Uint8Array.from(atob(tx.serializedTransactionBase64), (c) => c.charCodeAt(0));
+            const res = await solanaProvider.signAndSendTransaction({ serialize: () => bytes });
+            if (res?.signature) {
+              submissions.push({
+                chain: "Solana",
+                txHash: res.signature,
+                walletAddress: solanaAddress,
+                legsMeta: tx.legsMeta,
+              });
+            }
+          } else {
+            errors.push("Solana: Phantom serialized transaction payload unavailable.");
+          }
+        } catch (err: any) {
+          errors.push(`Solana: ${err?.message || "Signature declined"}`);
+        }
+      }
+    })();
+
+    const evmPromise = (async () => {
+      for (const tx of evmTxs) {
+        if (!evmProvider?.request || !/^0x[a-fA-F0-9]{40}$/.test(evmAddress || "")) {
+          errors.push(`${tx.chain}: Connect MetaMask/EVM wallet to sign transaction.`);
+          continue;
+        }
+        try {
+          const switched = await this.switchWalletNetwork(evmProvider, tx.chain as Blockchain);
+          if (!switched) {
+            errors.push(`${tx.chain}: Network switch rejected in wallet.`);
+            continue;
+          }
+          const txHash: string = await evmProvider.request({
+            method: "eth_sendTransaction",
+            params: [
+              {
+                from: evmAddress,
+                to: tx.routerAddress,
+                data: tx.calldata,
+                ...(tx.gasEstimateHex ? { gas: tx.gasEstimateHex } : {}),
+              },
+            ],
+          });
+          if (txHash) {
+            submissions.push({
+              chain: tx.chain,
+              txHash,
+              walletAddress: evmAddress,
+              legsMeta: tx.legsMeta,
+            });
+          }
+        } catch (err: any) {
+          errors.push(`${tx.chain}: ${err?.message || "Signature declined"}`);
+        }
+      }
+    })();
+
+    await Promise.all([solPromise, evmPromise]);
+
+    if (submissions.length === 0) {
+      return { submittedCount: 0, confirmedTrades: [], confirmedGas: [], errors };
+    }
+
+    try {
+      const confirmRes = await fetch("/api/execution/confirm-receipt", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ submissions }),
+      });
+      const confirmJson = await confirmRes.json();
+      if (!confirmRes.ok || !confirmJson.success) {
+        errors.push(confirmJson?.error || "On-chain receipt verification failed.");
+        return { submittedCount: submissions.length, confirmedTrades: [], confirmedGas: [], errors };
+      }
+
+      return {
+        submittedCount: submissions.length,
+        confirmedTrades: Array.isArray(confirmJson.trades) ? confirmJson.trades : [],
+        confirmedGas: Array.isArray(confirmJson.gasTransactions) ? confirmJson.gasTransactions : [],
+        errors,
+      };
+    } catch (err: any) {
+      errors.push(err?.message || "Failed submitting transaction receipts for verification.");
+      return { submittedCount: submissions.length, confirmedTrades: [], confirmedGas: [], errors };
+    }
   }
 }
 

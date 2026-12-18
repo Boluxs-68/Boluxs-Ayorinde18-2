@@ -107,9 +107,9 @@ export const MemoizedExecutedTradesList = React.memo<MemoizedExecutedTradesListP
       return (
         <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
           <div className="py-8 text-center text-xs text-gray-400 font-mono flex flex-col items-center justify-center gap-2">
-            <span className="text-amber-400/80 font-semibold">No trades executed yet</span>
+            <span className="text-amber-400/80 font-semibold">No verified mainnet trades yet</span>
             <span className="text-gray-500 max-w-md">
-              All demo trades have been cleared. All trades, flash loan routing, and profit sweeps will begin immediately after your first gas fee payment!
+              Confirmed on-chain flash loan executions appear here immediately after receipt verification.
             </span>
           </div>
         </div>

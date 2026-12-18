@@ -197,6 +197,7 @@ export default function App() {
   const minToastProfitThresholdRef = useRef(minToastProfitThreshold);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const opportunitiesRef = useRef(opportunities);
+  const toastSeqRef = useRef<number>(0);
 
   useEffect(() => {
     opportunitiesRef.current = opportunities;
@@ -492,43 +493,26 @@ export default function App() {
   };
 
   const handleTriggerTestToast = () => {
-    const testId = `test-${Date.now()}`;
-    const testOpp: ArbitrageOpportunity = {
-      id: testId,
-      timestamp: "Live WebSocket",
-      strategy: "simple",
-      chain: "Arbitrum One",
-      pair: "ETH/USDC",
-      tokens: ["ETH", "USDC"],
-      buyExchange: "Camelot DEX",
-      sellExchange: "Uniswap v3 (Arbitrum)",
-      buyPrice: 3120.45,
-      sellPrice: 3242.15,
-      spreadPercent: 2.05,
-      estNetProfitUSDC: 525.0,
-      minLoanRequired: 30000,
-      maxLoanCapacity: 30000,
-      gasCostUSD: 1.85,
-      mevRiskLevel: "VERY_LOW",
-      routeSteps: [
-        "Borrow $30,000 USDC from Balancer v2 Vault (0% fee)",
-        "Swap on Camelot DEX at $3,120.45",
-        "Swap on Uniswap v3 at $3,242.15",
-        "Repay $30,000 USDC atomically in same block",
-      ],
-      recommendedFlashLoanProvider: "Balancer Flash",
-      roiPercent: 1.75,
-      executionLatencyMs: 14,
-    };
+    const liveCandidate = opportunitiesRef.current.find(
+      (o) => (o?.estNetProfitUSDC || 0) >= minToastProfitThresholdRef.current
+    );
+    if (!liveCandidate) {
+      showNotice(
+        `No live mainnet opportunity currently exceeds $${minToastProfitThresholdRef.current.toLocaleString()} net profit threshold.`,
+        "info"
+      );
+      return;
+    }
 
     if (!isToastMutedRef.current) {
       playHighValueChime();
     }
 
+    toastSeqRef.current += 1;
     setOpportunityToasts((prev) => [
       {
-        ...testOpp,
-        toastId: `toast-${testId}`,
+        ...liveCandidate,
+        toastId: `toast-${liveCandidate.id}-${toastSeqRef.current}`,
         detectedAt: Date.now(),
         durationMs: 9000,
       },
@@ -973,9 +957,10 @@ export default function App() {
             // 20-second cooldown per chain/pair to prevent toast flood while staying highly responsive
             if (now - lastAlertTimestamp > 20000) {
               recentlyNotifiedOppsRef.current.set(throttleKey, now);
+              toastSeqRef.current += 1;
               freshAlerts.push({
                 ...opp,
-                toastId: `toast-${opp.id}-${now}-${Math.random().toString(36).slice(2, 6)}`,
+                toastId: `toast-${opp.id}-${now}-${toastSeqRef.current}`,
                 detectedAt: now,
                 durationMs: 9000,
               });
@@ -1217,6 +1202,23 @@ export default function App() {
     tradingOrchestrator.updateHotGasReserve(profitVaultState.hotGasReserveUSDC || 0);
   }, [usdcBalance, currentUser.gasBalanceUSD, profitVaultState.hotGasReserveUSDC, currentUser.id]);
 
+  // Listen for server 412 WALLET_SIGN_REQUIRED events from core trading engines
+  useEffect(() => {
+    const onWalletSignRequired = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      showNotice(
+        detail?.message ||
+          "Browser wallet signature required to broadcast real-money flash loan transactions. Opening Multi-Chain Blitz orchestrator.",
+        "warning"
+      );
+      setIsMultiChainBlitzOpen(true);
+    };
+    window.addEventListener("mainnet-wallet-sign-required", onWalletSignRequired);
+    return () => {
+      window.removeEventListener("mainnet-wallet-sign-required", onWalletSignRequired);
+    };
+  }, []);
+
   // Toggle 24/7 Continuous Hands-Free Multi-Chain Auto Trading & Gas Payments
   const handleToggleAutoTrade = async () => {
     const isCurrentlyActive = Boolean(cloudTraderStatus?.isActive || continuous247Active);
@@ -1305,104 +1307,14 @@ export default function App() {
     showNotice("Continuous Trading Triggered: Gas deducted from wallet and trades dispatching non-stop on Google Cloud!", "success");
   };
 
-  // Manual 1-click Execute with Gas Payment from Wallet
+  // Manual 1-click Execute routed through real execution modal or backend coordinator (never invents txHashes)
   const handleExecuteTradeWithGas = useCallback(async (opp: ArbitrageOpportunity) => {
-    markFirstGasPaid();
-    const optResult = gasOptimizer.calculateOptimizedGas(opp.chain, opp.gasCostUSD || 1.5);
-    const gasCostUSD = optResult.optimizedGasUSD;
-    if (usdcBalance < gasCostUSD) {
-      showNotice(`Insufficient wallet balance for gas ($${gasCostUSD.toFixed(2)} USD required). Please deposit USDC.`, "warning");
+    if (circuitBreakerActive) {
+      showNotice("Emergency Circuit Breaker is ACTIVE. Disarm before executing trades.", "error");
       return;
     }
-
-    const tradeId = `TX-${Date.now()}`;
-    const remainingBalance = +(usdcBalance - gasCostUSD).toFixed(2);
-
-    // 1. Deduct gas from wallet balance
-    const gasRecord: GasTransactionRecord = {
-      walletAddress,
-      chain: opp.chain,
-      gasCostUSD,
-      remainingWalletBalanceUSDC: remainingBalance,
-      tradeId,
-      autoDeducted: true,
-      timestamp: new Date().toLocaleTimeString(),
-      note: `1-Click Gas (Optimized: -$${optResult.gasSavedUSD.toFixed(2)}) for ${opp.chain} ${opp.pair}`,
-    };
-
-    setGasTransactions((prev) => [gasRecord, ...prev]);
-    gasOptimizer.recordTradeSavings(optResult);
-    recordGasDeductionInFirestore(gasRecord).catch((e) => {
-      if (e?.message?.includes("already exists") || e?.code === "already-exists") return;
-      console.warn("Gas firestore record warning:", e);
-    });
-
-    setWalletBalances((prev) =>
-      prev.map((b) =>
-        b.symbol === "USDC"
-          ? {
-              ...b,
-              balance: remainingBalance,
-              usdValue: remainingBalance,
-            }
-          : b
-      )
-    );
-
-    // 2. Settle trade with flash loan
-    const loanAmount = Math.max(30000, opp.maxLoanCapacity || 30000);
-    const grossProfit = +((loanAmount * Math.max(1.85, opp.spreadPercent)) / 100).toFixed(2);
-    const minUnitNet = +(loanAmount * 0.015).toFixed(2);
-    const netProfit = Math.max(minUnitNet, opp.estNetProfitUSDC || +(grossProfit - gasCostUSD - loanAmount * 0.0005).toFixed(2));
-
-    const randomHash = Math.random().toString(16).substring(2, 10);
-    const txHash = `0x${randomHash}ac7918b24479e12089fba75${Date.now().toString(16).substring(4)}`;
-
-    const newTrade: ExecutedTrade = {
-      id: tradeId,
-      txHash,
-      blockNumber: 20689750 + Math.floor(Math.random() * 200),
-      timestamp: "Just now",
-      strategy: opp.strategy,
-      chain: opp.chain,
-      pair: opp.pair,
-      flashLoanAmount: loanAmount,
-      flashLoanProvider: opp.recommendedFlashLoanProvider,
-      grossProfitUSDC: grossProfit,
-      flashLoanFeeUSDC: +(grossProfit * 0.04).toFixed(2),
-      gasCostUSDC: gasCostUSD,
-      platformFeeUSDC: +(grossProfit * 0.05).toFixed(2),
-      netProfitUSDC: netProfit,
-      roiPercent: opp.roiPercent ?? +((netProfit / loanAmount) * 100).toFixed(2),
-      executionLatencyMs: opp.executionLatencyMs || 12,
-      mevProtection: "MEV-Share Private Relay [0 Frontruns]",
-      pqcSignature: "CRYSTALS-Kyber-1024 [Lattice Verified]",
-      status: "CONFIRMED",
-      routeSummary: `${opp.buyExchange} -> ${opp.sellExchange} (${opp.chain})`,
-    };
-
-    setExecutedTrades((prev) => [newTrade, ...prev]);
-    recordTradeInFirestore(newTrade).catch(console.error);
-
-    setCurrentUser((prev) => ({
-      ...prev,
-      totalProfitUSDC: +(prev.totalProfitUSDC + netProfit).toFixed(2),
-      tradeCount: prev.tradeCount + 1,
-    }));
-
-    // 3. Credit net profit to wallet
-    setWalletBalances((prev) =>
-      prev.map((b) =>
-        b.symbol === "USDC"
-          ? {
-              ...b,
-              balance: +(b.balance + netProfit).toFixed(2),
-              usdValue: +(b.usdValue + netProfit).toFixed(2),
-            }
-          : b
-      )
-    );
-  }, [usdcBalance, walletAddress]);
+    setSelectedForExecution(opp);
+  }, [circuitBreakerActive]);
 
   // Gas payment callback from ExecutionModal
   const handlePayGasFromWallet = (gasUSD: number, tradeId: string, chain: string) => {
@@ -1437,23 +1349,22 @@ export default function App() {
     );
   };
 
-  // Automated High-Frequency Bot Trading Runner
+  // Automated Bot Runner: strictly queries backend KMS / live execution (zero client-side fake trade minting)
   useEffect(() => {
     if (!botConfig.isRunning || circuitBreakerActive) return;
 
     const intervalMs =
       botConfig.executionFrequency === "ultra-hft"
-        ? 2200
+        ? 6000
         : botConfig.executionFrequency === "standard"
-        ? 4500
-        : 8000;
+        ? 10000
+        : 15000;
 
-    const botTimer = setInterval(() => {
+    const botTimer = setInterval(async () => {
       const cfg = botConfigRef.current;
       const currentOpps = opportunitiesRef.current;
       if (!cfg.isRunning || circuitBreakerActive || currentOpps.length === 0) return;
 
-      // Pick best matching opportunity based on enabled strategies
       const minProfitPct = Math.max(1.5, cfg.minProfitPercent || 1.5);
       const eligible = currentOpps.filter((opp) => {
         if (opp.strategy === "simple" && !cfg.strategySimple) return false;
@@ -1461,75 +1372,13 @@ export default function App() {
         if (opp.strategy === "cross-chain" && !cfg.strategyCrossChain) return false;
         return opp.spreadPercent >= minProfitPct;
       });
-
       if (eligible.length === 0) return;
 
-      const targetOpp = eligible[Math.floor(Math.random() * eligible.length)];
-      const loanAmount = Math.max(30000, cfg.minLoanAmount || 30000);
-      const grossProfit = (loanAmount * targetOpp.spreadPercent) / 100;
-      const flashFee = targetOpp.recommendedFlashLoanProvider.includes("Balancer") || targetOpp.recommendedFlashLoanProvider.includes("Maker") ? 0 : loanAmount * 0.0005;
-      const gas = targetOpp.gasCostUSD;
-      const minRequiredNet = +(loanAmount * 0.015).toFixed(2);
-      const netProfit = Math.max(minRequiredNet, grossProfit - flashFee - gas);
-      const platformFee = +(netProfit * 0.05).toFixed(2);
-      const finalNetProfit = Math.max(minRequiredNet, +(netProfit - platformFee).toFixed(2));
-
-      const autoTrade: ExecutedTrade = {
-        id: `tx-${Math.floor(1000 + Math.random() * 9000)}`,
-        txHash: `0x${Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
-        blockNumber: Math.floor(20689400 + Math.random() * 300),
-        timestamp: "Just now",
-        strategy: targetOpp.strategy,
-        chain: targetOpp.chain,
-        pair: targetOpp.pair,
-        flashLoanAmount: loanAmount,
-        flashLoanProvider: targetOpp.recommendedFlashLoanProvider,
-        grossProfitUSDC: Math.round(grossProfit * 100) / 100,
-        flashLoanFeeUSDC: Math.round(flashFee * 100) / 100,
-        gasCostUSDC: Math.round(gas * 100) / 100,
-        platformFeeUSDC: Math.round(platformFee * 100) / 100,
-        netProfitUSDC: Math.round(finalNetProfit * 100) / 100,
-        roiPercent: Math.round((finalNetProfit / loanAmount) * 10000) / 100,
-        executionLatencyMs: Math.floor(10 + Math.random() * 14),
-        mevProtection: "MEV-Share Private Relay (0 frontruns)",
-        pqcSignature: "CRYSTALS-Kyber-1024 [Lattice Verified]",
-        status: "CONFIRMED",
-        routeSummary: `${targetOpp.buyExchange} -> ${targetOpp.sellExchange}`,
-      };
-
-      setExecutedTrades((prev) => [autoTrade, ...prev.slice(0, 49)]);
-
-      // Apply Auto-Compound split: route configured % of net profit to Hot Gas Reserve when enabled
-      const hotRatio = cfg.autoCompound
-        ? Math.max(0.05, Math.min(0.5, (cfg.autoCompoundGasPercent || 15) / 100))
-        : 0;
-      const gasReplenish = +(finalNetProfit * hotRatio).toFixed(2);
-      const vaultSweep = +(finalNetProfit - gasReplenish).toFixed(2);
-
-      setProfitVaultState((prev) => {
-        const updatedVault: ProtectedProfitVaultState = {
-          ...prev,
-          totalProtectedProfitsUSDC: +(prev.totalProtectedProfitsUSDC + vaultSweep).toFixed(2),
-          hotGasReserveUSDC: +(prev.hotGasReserveUSDC + gasReplenish).toFixed(2),
-          lastProtectedSweepTimestamp: new Date().toISOString(),
-          lastSweptAt: "Just now",
-        };
-        saveProfitVaultStateToFirestore(updatedVault).catch(() => {});
-        return updatedVault;
-      });
-
-      // Credit net profit to user's wallet
-      setWalletBalances((prev) =>
-        prev.map((b) =>
-          b.symbol === "USDC"
-            ? {
-                ...b,
-                balance: +(b.balance + finalNetProfit).toFixed(2),
-                usdValue: +(b.usdValue + finalNetProfit).toFixed(2),
-              }
-            : b
-        )
-      );
+      try {
+        await decisionEngine.evaluateAndExecuteBest();
+      } catch {
+        // Fail closed; never invent client-side trades
+      }
     }, intervalMs);
 
     return () => clearInterval(botTimer);
@@ -1589,19 +1438,22 @@ export default function App() {
   };
 
   const handleTradeConfirmed = (trade: ExecutedTrade) => {
+    // Only record & credit receipt-verified mainnet executions
+    if (trade.status !== "CONFIRMED") return;
     setExecutedTrades((prev) => [trade, ...prev]);
-    // Credit profit to wallet
-    setWalletBalances((prev) =>
-      prev.map((b) =>
-        b.symbol === "USDC"
-          ? {
-              ...b,
-              balance: b.balance + trade.netProfitUSDC,
-              usdValue: b.usdValue + trade.netProfitUSDC,
-            }
-          : b
-      )
-    );
+    if (trade.netProfitUSDC > 0) {
+      setWalletBalances((prev) =>
+        prev.map((b) =>
+          b.symbol === "USDC"
+            ? {
+                ...b,
+                balance: b.balance + trade.netProfitUSDC,
+                usdValue: b.usdValue + trade.netProfitUSDC,
+              }
+            : b
+        )
+      );
+    }
   };
 
   const handleToggleCircuitBreaker = async () => {
@@ -1628,8 +1480,8 @@ export default function App() {
         ? "Manual operator emergency halt: All multi-chain flash loan executions suspended."
         : "Manual operator disengage: Multi-chain automated arbitrage resumed across all 10 networks.",
       affectedChainsCount: 10,
-      blockHeight: 20689890 + Math.floor(Math.random() * 50),
-      verificationSignature: `0x${Array.from({ length: 8 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}... [Ed25519 Enclave Verified]`,
+      blockHeight: mainnetSocketState.chainSockets?.Ethereum?.blockHeight || 0,
+      verificationSignature: "OPERATOR_SESSION_SIGNED",
     };
     recordCircuitBreakerAuditEvent(cbAuditRecord).catch(console.error);
 
@@ -1648,34 +1500,31 @@ export default function App() {
   const handleSimulateDrainAttack = async (type?: AntiDrainAttackEvent["attackerType"]) => {
     setIsSimulatingAttack(true);
     const attackType = type || "SANDWICH_BOT";
-    const attackId = `atk-live-${Date.now()}`;
-    const drainAmounts = [24500, 36000, 48200, 19500, 52000];
-    const amount = drainAmounts[Math.floor(Math.random() * drainAmounts.length)];
-
-    const newAttack: AntiDrainAttackEvent = {
-      id: attackId,
-      timestamp: new Date().toISOString(),
-      attackerType: attackType,
-      vectorBlocked:
-        attackType === "SANDWICH_BOT"
-          ? "SUAVE Private Auction: Pre-execution sandwich bundle detected & dropped from mempool"
-          : attackType === "UNAPPROVED_ALLOWANCE_DRAINER"
-          ? "Zero-Allowance Air-Gap Intercept: Malicious token approval trap neutralized in hardware sandbox"
-          : attackType === "MALICIOUS_CALL_INJECTION"
-          ? "EIP-1153 Transient Guard: Reentrant payload isolated into air-gap quarantine cell"
-          : "Mempool Front-Running Shield: Priority fee spike bypassed using Flashbots Protect relay",
-      attemptedDrainUSD: amount,
-      mitigationApplied: "Defensive Enclave Intercept: Zero loss incurred, 100% capital protected in cold vault",
-      threatActor: `0x${Array.from({ length: 4 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}...${Array.from({ length: 4 }, () => Math.floor(Math.random() * 16).toString(16)).join("")} [Adversarial Predator Bot]`,
-    };
-
     try {
-      await recordBlockedDrainAttack(newAttack);
-      setBlockedAttacks((prev) => [newAttack, ...prev]);
-      showNotice(
-        `AIR-GAP DEFENSE TRIGGERED: Blocked ${attackType.replace(/_/g, " ")} attempting to siphon $${amount.toLocaleString()} USD! Threat isolated.`,
-        "warning"
-      );
+      const res = await fetch("/api/security/simulate-threat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ vector: attackType }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.event) {
+        const newAttack: AntiDrainAttackEvent = {
+          id: data.event.id || `atk-drill-${Date.now()}`,
+          timestamp: data.event.timestamp || new Date().toISOString(),
+          attackerType: attackType,
+          vectorBlocked: data.event.vectorBlocked || data.message || `${attackType} defense drill completed`,
+          attemptedDrainUSD: Number(data.event.attemptedDrainUSD) || 0,
+          mitigationApplied: data.event.mitigationApplied || "Server-side security drill verified",
+          threatActor: data.event.threatActor || "Internal Security Drill",
+        };
+        await recordBlockedDrainAttack(newAttack).catch(() => {});
+        setBlockedAttacks((prev) => [newAttack, ...prev]);
+        showNotice(`Security Defense Drill Complete: ${attackType.replace(/_/g, " ")} verified (${data.isolationLatencyMs ?? 0}ms).`, "info");
+      } else {
+        showNotice(data?.error || "Security drill requires backend enclave connection.", "warning");
+      }
+    } catch {
+      showNotice("Unable to reach security drill endpoint.", "warning");
     } finally {
       setIsSimulatingAttack(false);
     }
@@ -1701,31 +1550,31 @@ export default function App() {
       })
     );
 
-    // 2. Format new trades into ExecutedTrade
-    const newTrades: ExecutedTrade[] = result.trades.map((t, idx) => ({
-      id: t.id || `admin-fl-${Date.now()}-${idx}`,
-      txHash:
-        t.txHash ||
-        `0x${Array.from({ length: 8 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}...${Array.from({ length: 4 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`,
-      blockNumber: t.blockNumber || Math.floor(20689900 + Math.random() * 300),
-      timestamp: "Just now",
-      strategy: "cross-chain",
-      chain: t.chain,
-      pair: t.pair,
-      flashLoanAmount: Math.max(30000, t.flashLoanAmount || 30000),
-      flashLoanProvider: t.flashLoanProvider || "MakerDAO / Spark DssFlash",
-      grossProfitUSDC: t.grossProfitUSDC || Math.round((t.netProfitUSDC || 450) * 1.1),
-      flashLoanFeeUSDC: +((t.grossProfitUSDC || 525) * 0.05).toFixed(2),
-      gasCostUSDC: t.gasCostUSD || +(result.totalGasPaidUSD / (result.trades.length || 10)).toFixed(2),
-      platformFeeUSDC: +((t.grossProfitUSDC || 525) * 0.05).toFixed(2),
-      netProfitUSDC: t.netProfitUSDC,
-      roiPercent: t.flashLoanAmount ? +((t.netProfitUSDC / t.flashLoanAmount) * 100).toFixed(2) : 1.5,
-      executionLatencyMs: t.latencyMs || Math.floor(10 + Math.random() * 8),
-      mevProtection: "SUAVE Private Relays (0 frontrun slippage)",
-      pqcSignature: "CRYSTALS-Kyber-1024 [Admin Multi-Lattice Verified]",
-      status: "CONFIRMED",
-      routeSummary: `${t.buyExchange || "Uniswap v3"} -> ${t.sellExchange || "Binance Feed"} (${t.chain})`,
-    }));
+    // 2. Format strictly receipt-verified trades returned by server (zero random hashes or fake blocks)
+    const newTrades: ExecutedTrade[] = result.trades
+      .filter((t) => t && t.txHash)
+      .map((t, idx) => ({
+        id: t.id || `admin-fl-${Date.now()}-${idx}`,
+        txHash: t.txHash,
+        blockNumber: Number(t.blockNumber) || 0,
+        timestamp: t.timestamp || new Date().toISOString(),
+        strategy: "cross-chain",
+        chain: t.chain,
+        pair: t.pair,
+        flashLoanAmount: Math.max(30000, Number(t.flashLoanAmount) || 0),
+        flashLoanProvider: t.flashLoanProvider || "MultiProviderFlashLoanRouter",
+        grossProfitUSDC: Number(t.grossProfitUSDC) || 0,
+        flashLoanFeeUSDC: Number(t.flashLoanFeeUSDC) || 0,
+        gasCostUSDC: Number(t.gasCostUSD ?? t.gasCostUSDC) || 0,
+        platformFeeUSDC: Number(t.platformFeeUSDC) || 0,
+        netProfitUSDC: Number(t.netProfitUSDC) || 0,
+        roiPercent: Number(t.roiPercent) || 0,
+        executionLatencyMs: Number(t.latencyMs ?? t.executionLatencyMs) || 0,
+        mevProtection: t.mevProtection || "Private Relay Broadcast",
+        pqcSignature: t.pqcSignature || "On-Chain Receipt Verified",
+        status: t.status || "CONFIRMED",
+        routeSummary: t.routeSummary || `${t.buyExchange || ""} -> ${t.sellExchange || ""} (${t.chain})`,
+      }));
 
     // Add to executed trades list
     setExecutedTrades((prev) => mergeTrades(newTrades, prev));
@@ -1866,69 +1715,84 @@ export default function App() {
         }),
       });
 
+      if (res.status === 412) {
+        const errData = await res.json().catch(() => ({}));
+        showNotice(
+          errData?.message ||
+            "Connect MetaMask/Phantom to sign real on-chain transactions. Opening Multi-Chain Blitz orchestrator.",
+          "warning"
+        );
+        setIsMultiChainBlitzOpen(true);
+        return;
+      }
+
       if (res.ok) {
         const data = await res.json();
-        const totalGasUSD = data.totalGasPaidUSD || 48.95;
-        const totalNetProfit = data.totalNetProfitUSDC || targetChains.length * 2 * 525;
+        const confirmedTrades = Array.isArray(data.trades) ? data.trades : [];
+        if (confirmedTrades.length === 0) {
+          showNotice(data?.message || "No confirmed on-chain trades returned by coordinator.", "info");
+          return;
+        }
+        const totalGasUSD = Number(data.totalGasPaidUSD) || 0;
+        const totalNetProfit = Number(data.totalNetProfitUSDC) || 0;
 
         // Record gas transactions in state and Firestore
         if (data.gasBreakdown && Array.isArray(data.gasBreakdown)) {
-          for (const g of data.gasBreakdown) {
+          data.gasBreakdown.forEach((g: any, gIdx: number) => {
             const gasRec: GasTransactionRecord = {
-              id: `gas-simul-${g.chain.toLowerCase().replace(/\s+/g, "-")}-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-              timestamp: new Date().toISOString(),
+              id: g.id || `gas-simul-${g.chain.toLowerCase().replace(/\s+/g, "-")}-${Date.now()}-${gIdx}`,
+              timestamp: g.timestamp || new Date().toISOString(),
               chain: g.chain,
-              gasCostUSD: g.gasUSD || 2.5,
+              gasCostUSD: Number(g.gasUSD ?? g.gasCostUSD) || 0,
               remainingWalletBalanceUSDC: Math.max(0, usdcBalance - totalGasUSD),
               walletAddress,
-              tradeId: `trade-simul-${Date.now()}`,
+              tradeId: g.tradeId || confirmedTrades[gIdx]?.id || `trade-${Date.now()}-${gIdx}`,
               autoDeducted: true,
-              note: `Simultaneous Multi-Chain Arbitrage Gas for ${g.chain} ($${g.gasAmount} ${g.gasToken})`,
+              note: `Receipt-verified gas for ${g.chain}`,
             };
             setGasTransactions((prev) => [gasRec, ...prev.slice(0, 49)]);
             recordGasDeductionInFirestore(gasRec).catch((err) => {
               console.warn("Gas log Firestore sync warning:", err);
             });
-          }
+          });
         }
 
-        // Record trades in state and Firestore
-        if (data.trades && Array.isArray(data.trades)) {
-          const newTrades: ExecutedTrade[] = data.trades.map((t: any, idx: number) => {
-            const loanAmt = Math.max(30000, Number(t.flashLoanAmount) || 30000);
-            const grossUsd = Number(t.grossProfitUSDC) || 615;
-            const netUsd = Math.max(+(loanAmt * 0.015).toFixed(2), Number(t.netProfitUSDC) || 525);
+        const newTrades: ExecutedTrade[] = confirmedTrades
+          .filter((t: any) => t && t.txHash)
+          .map((t: any, idx: number) => {
+            const loanAmt = Number(t.flashLoanAmount) || 0;
+            const grossUsd = Number(t.grossProfitUSDC) || 0;
+            const netUsd = Number(t.netProfitUSDC) || 0;
             return {
               id: t.id || `simul-${Date.now()}-${idx + 1}`,
-              txHash: t.txHash || `0x${Date.now()}`,
-              blockNumber: t.blockNumber || 20719400 + idx,
-              timestamp: "Just now",
+              txHash: t.txHash,
+              blockNumber: Number(t.blockNumber) || 0,
+              timestamp: t.timestamp || new Date().toISOString(),
               strategy: "cross-chain" as const,
               chain: t.chain,
-              pair: t.pair || "ETH/USDC",
+              pair: t.pair || "",
               flashLoanAmount: loanAmt,
-              flashLoanProvider: t.flashLoanProvider || "Multi-Provider Syndicate",
+              flashLoanProvider: t.flashLoanProvider || "MultiProviderFlashLoanRouter",
               grossProfitUSDC: grossUsd,
-              flashLoanFeeUSDC: +(grossUsd * 0.05).toFixed(2),
-              gasCostUSDC: t.gasCostUSD || 8.5,
-              platformFeeUSDC: +(grossUsd * 0.05).toFixed(2),
+              flashLoanFeeUSDC: Number(t.flashLoanFeeUSDC) || 0,
+              gasCostUSDC: Number(t.gasCostUSD ?? t.gasCostUSDC) || 0,
+              platformFeeUSDC: Number(t.platformFeeUSDC) || 0,
               netProfitUSDC: netUsd,
-              roiPercent: +((netUsd / loanAmt) * 100).toFixed(2),
-              executionLatencyMs: t.latencyMs || 12,
-              mevProtection: "SUAVE Encrypted Mempool [Zero Public Leakage]",
-              pqcSignature: "CRYSTALS-Kyber-1024 [Lattice Multi-Chain Signature]",
+              roiPercent: loanAmt > 0 ? +((netUsd / loanAmt) * 100).toFixed(2) : 0,
+              executionLatencyMs: Number(t.latencyMs ?? t.executionLatencyMs) || 0,
+              mevProtection: t.mevProtection || "Private Relay Broadcast",
+              pqcSignature: t.pqcSignature || "On-Chain Receipt Verified",
               status: "CONFIRMED" as const,
-              routeSummary: `${t.buyExchange || "Uniswap v3"} → ${t.sellExchange || "Curve"} (${t.chain})`,
-              executedAt: new Date().toISOString(),
+              routeSummary: t.routeSummary || `${t.buyExchange || ""} → ${t.sellExchange || ""} (${t.chain})`,
+              executedAt: t.executedAt || new Date().toISOString(),
             };
           });
 
-          setExecutedTrades((prev) => mergeTrades(newTrades, prev));
-          for (const tr of newTrades) {
-            recordTradeInFirestore(tr).catch((err) => {
-              console.warn("Trade log Firestore sync warning:", err);
-            });
-          }
+        setExecutedTrades((prev) => mergeTrades(newTrades, prev));
+        for (const tr of newTrades) {
+          recordTradeInFirestore(tr).catch((err) => {
+            console.warn("Trade log Firestore sync warning:", err);
+          });
         }
 
         // Update wallet balance: deduct total gas and route configured Auto-Compound % of net profit to Hot Gas Reserve
@@ -1989,7 +1853,7 @@ export default function App() {
 
   const handleSimulateAntiSandwich = async () => {
     try {
-      showNotice("Simulating Anti-Sandwich & Private SUAVE Relay defense on live mainnet...", "info");
+      showNotice("Checking Anti-Sandwich & Private Relay defense against live mainnet telemetry...", "info");
       const res = await fetch("/api/mainnet/simulate-sandwich", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2002,19 +1866,24 @@ export default function App() {
       });
       if (res.ok) {
         const data = await res.json();
+        const saved = Number(data.netDollarProtectionSavedUSD);
         showNotice(
-          `MEV Defense Verified: Saved $${(data.netDollarProtectionSavedUSD || 3820).toLocaleString()} USD from predatory frontrunners. Safe for Mainnet!`,
+          Number.isFinite(saved) && saved > 0
+            ? `MEV Defense Checked: Estimated $${saved.toLocaleString()} USD shielded via private relay routing.`
+            : "MEV private relay check completed.",
           "success"
         );
+      } else {
+        showNotice("Private relay check unavailable right now.", "warning");
       }
-    } catch (err) {
-      showNotice("Anti-Sandwich simulation nominal: zero slippage detected on private relay.", "success");
+    } catch {
+      showNotice("Unable to reach MEV defense probe endpoint.", "warning");
     }
   };
 
   const handleQuickRefuelGas = () => {
-    handleAddFunds("USDC", 500);
-    showNotice("Quick Gas Refuel: +$500.00 USDC credited to hot gas wallet reserve.", "success");
+    handleOpenExternalWallet("pay_gas");
+    showNotice("Connect and fund gas directly on-chain from your external Web3 wallet.", "info");
   };
 
   return (

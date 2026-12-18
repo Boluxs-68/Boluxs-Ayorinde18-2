@@ -54,7 +54,7 @@ export const WalletModal: React.FC<WalletModalProps> = ({
   onOpenMultiChainBlitz,
   onMultiChainExecuted,
   gasTransactions = [],
-  continuous247Active = true,
+  continuous247Active = false,
   onToggleContinuous247,
   profitVaultState,
   onReplenishGasReserve,
@@ -121,20 +121,35 @@ export const WalletModal: React.FC<WalletModalProps> = ({
         }),
       });
 
+      if (res.status === 412) {
+        const errData = await res.json().catch(() => ({}));
+        setGasResultNotice(
+          errData?.message ||
+            "Connect MetaMask/Phantom to sign real on-chain transactions. Opening Multi-Chain Blitz orchestrator..."
+        );
+        if (onOpenMultiChainBlitz) {
+          onOpenMultiChainBlitz();
+        }
+        return;
+      }
+
       if (res.ok) {
         const data = await res.json();
-        const gasUSD = data.totalGasPaidUSD || 42.5;
-        const netProfit = data.totalNetProfitUSDC || 5250.0;
+        const gasUSD = Number(data.totalGasPaidUSD) || 0;
+        const netProfit = Number(data.totalNetProfitUSDC) || 0;
 
-        if (onMultiChainExecuted) {
-          onMultiChainExecuted(netProfit, gasUSD);
+        if (netProfit > 0 || gasUSD > 0) {
+          if (onMultiChainExecuted) {
+            onMultiChainExecuted(netProfit, gasUSD);
+          }
+          setGasResultNotice(
+            `SUCCESS: Receipt-verified $${gasUSD.toFixed(2)} gas paid on-chain. Net profit +$${netProfit.toLocaleString(undefined, { minimumFractionDigits: 2 })} USDC confirmed.`
+          );
         } else {
-          onAddFunds("USDC", netProfit - gasUSD);
+          setGasResultNotice(
+            data?.message || "No confirmed on-chain profit recorded for this batch."
+          );
         }
-
-        setGasResultNotice(
-          `SUCCESS: Paid $${gasUSD.toFixed(2)} gas from wallet. Multi-chain flash loan dispatched across 10 chains! Net profit +$${(netProfit ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })} USDC auto-swept to Protected Cold Vault.`
-        );
 
         if (onTriggerContinuousNow) {
           onTriggerContinuousNow();
@@ -453,47 +468,30 @@ export const WalletModal: React.FC<WalletModalProps> = ({
                 </div>
 
                 <div className="space-y-1.5 text-xs max-h-36 overflow-y-auto">
-                  <div className="p-2 rounded-lg bg-rose-950/20 border border-rose-500/30 flex items-center justify-between">
-                    <div>
-                      <span className="font-mono text-rose-300 text-[11px] font-bold block">
-                        [BLOCKED] Sandwich MEV Extraction Attempt
-                      </span>
-                      <span className="text-[10px] text-gray-400">
-                        Attacker: 0xae2f...8921 (JaredFromSubway bot) • Shield: SUAVE Private Relay Tunnel
-                      </span>
+                  {blockedAttacks.length === 0 ? (
+                    <div className="p-3 rounded-lg bg-white/[0.02] border border-white/5 text-center text-[11px] font-mono text-gray-500">
+                      No intercepted drain threats logged yet. Live sensors monitor active mainnet transactions.
                     </div>
-                    <span className="text-[11px] font-mono text-emerald-400 font-bold">
-                      +$2,450.00 Saved
-                    </span>
-                  </div>
-
-                  <div className="p-2 rounded-lg bg-rose-950/20 border border-rose-500/30 flex items-center justify-between">
-                    <div>
-                      <span className="font-mono text-rose-300 text-[11px] font-bold block">
-                        [BLOCKED] Unapproved ERC-20 Allowance Drain Request
-                      </span>
-                      <span className="text-[10px] text-gray-400">
-                        Vector: Permit2 / Malicious Signature Siphon • Shield: Zero-Approval Air-Gap
-                      </span>
-                    </div>
-                    <span className="text-[11px] font-mono text-emerald-400 font-bold">
-                      +$14,200.00 Saved
-                    </span>
-                  </div>
-
-                  <div className="p-2 rounded-lg bg-rose-950/20 border border-rose-500/30 flex items-center justify-between">
-                    <div>
-                      <span className="font-mono text-rose-300 text-[11px] font-bold block">
-                        [BLOCKED] Public Mempool Flash-Loan Front-Runner
-                      </span>
-                      <span className="text-[10px] text-gray-400">
-                        Vector: Toxic Reordering Gas Bidder • Shield: Flashbots Direct Builder Relay
-                      </span>
-                    </div>
-                    <span className="text-[11px] font-mono text-emerald-400 font-bold">
-                      +$3,850.00 Saved
-                    </span>
-                  </div>
+                  ) : (
+                    blockedAttacks.map((atk) => (
+                      <div
+                        key={atk.id}
+                        className="p-2 rounded-lg bg-rose-950/20 border border-rose-500/30 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-mono text-rose-300 text-[11px] font-bold block truncate">
+                            [BLOCKED] {atk.attackerType.replace(/_/g, " ")}
+                          </span>
+                          <span className="text-[10px] text-gray-400 block truncate">
+                            {atk.threatActor} • {atk.vectorBlocked}
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-mono text-emerald-400 font-bold shrink-0">
+                          ${(Number(atk.attemptedDrainUSD) || 0).toLocaleString()} Defended
+                        </span>
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
             </div>
@@ -641,19 +639,19 @@ export const WalletModal: React.FC<WalletModalProps> = ({
                     ${(totalUSD ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </div>
                   <span className="text-[11px] text-emerald-400 font-mono mt-0.5 inline-block">
-                    +14.8% Realized Arbitrage Yield (Protected in Vault)
+                    ${(protectedProfits ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Protected Vault Balance
                   </span>
                 </div>
 
                 <div className="p-3 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-right">
                   <span className="text-[10px] text-cyan-400 font-mono uppercase block">
-                    Flash Loan Credit Line
+                    Min Unit Borrow / Chain
                   </span>
                   <span className="text-base font-bold font-mono text-white">
-                    $10,000,000+
+                    $30,000 USDC
                   </span>
                   <span className="text-[10px] text-gray-400 block">
-                    Zero Collateral Required
+                    Protocol Pool Liquidity Verified
                   </span>
                 </div>
               </div>
@@ -722,26 +720,35 @@ export const WalletModal: React.FC<WalletModalProps> = ({
                 ))}
               </div>
 
-              {/* Deposit Quick Form */}
+              {/* Deposit via On-Chain External Wallet */}
               <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/5 text-xs">
-                <span className="text-gray-200 font-semibold block mb-2">
-                  Deposit USDC into Working Balance:
+                <span className="text-gray-200 font-semibold block mb-1">
+                  Fund On-Chain Gas &amp; Working Balance:
                 </span>
+                <p className="text-[11px] text-gray-400 mb-2">
+                  Mainnet balances update strictly after verified on-chain transactions from your connected Web3 wallet.
+                </p>
                 <div className="flex items-center gap-2">
                   <input
                     type="number"
                     value={topUpAmount}
                     onChange={(e) => setTopUpAmount(Number(e.target.value))}
-                    step={5000}
+                    step={100}
                     className="flex-1 bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-cyan-500 transition-colors"
-                    placeholder="Amount USDC"
+                    placeholder="Amount USD"
                   />
                   <button
-                    onClick={() => onAddFunds("USDC", topUpAmount)}
+                    type="button"
+                    onClick={() => {
+                      if (onOpenExternalWallet) {
+                        onClose();
+                        onOpenExternalWallet("pay_gas");
+                      }
+                    }}
                     className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white font-semibold transition-all cursor-pointer text-xs shadow-[0_0_12px_rgba(6,182,212,0.3)]"
                   >
                     <ArrowDownLeft className="w-3.5 h-3.5" />
-                    <span>Deposit USDC</span>
+                    <span>Fund via Web3 Wallet</span>
                   </button>
                 </div>
               </div>

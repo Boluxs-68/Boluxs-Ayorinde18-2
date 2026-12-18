@@ -285,7 +285,7 @@ class ContinuousAutoTrader {
       const slotIndex = slotCounters.get(cand.chain) || 0;
       slotCounters.set(cand.chain, slotIndex + 1);
 
-      const candidateQuoteAge = Math.floor(65 + Math.random() * 95);
+      const candidateQuoteAge = 80;
       const evalDecision = decisionEngine.evaluateOpportunity(cand, candidateQuoteAge);
       if (evalDecision.action === "EXECUTE" && evalDecision.net_profit_usd > 0) {
         const standardGasUSD = evalDecision.fees?.gas || cand.gasCostUSD || 1.5;
@@ -338,133 +338,102 @@ class ContinuousAutoTrader {
     );
 
     this.broadcastStatus(
-      `Simultaneous MEV Bundle: Authorized $${totalBorrowedBatch.toLocaleString()} across ${fundedBatch.length} trades (2/chain × ${uniqueChainsInBatch.length} chains: ${chainsLabel}) -> Dispatching private relays...`,
+      `Simultaneous MEV Bundle: Requesting live mainnet execution for $${totalBorrowedBatch.toLocaleString()} across ${uniqueChainsInBatch.length} chains (${chainsLabel})...`,
       true
     );
 
     try {
+      const { getSessionToken } = await import("./authSession");
+      const token = getSessionToken();
+      const res = await fetch("/api/gas/pay-and-trigger", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          chains: uniqueChainsInBatch,
+          walletAddress: this.walletAddress || DESIGNATED_BURNER_WALLET,
+          totalLoanUSDC: totalBorrowedBatch,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+
+      if (res.status === 412 || json?.requiresWalletSignature) {
+        this.broadcastStatus(
+          `Wallet Signature Required: ${json?.error || "Connect MetaMask/Phantom or configure Cloud KMS in MAINNET_LIVE mode to execute live transactions."}`,
+          false
+        );
+        this.stop();
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("mainnet-wallet-sign-required", { detail: json })
+          );
+        }
+        return;
+      }
+
+      if (!res.ok || !json?.success) {
+        this.broadcastStatus(
+          `Execution aborted safely: ${json?.error || `HTTP ${res.status}`}. No unverified trades credited.`,
+          false
+        );
+        return;
+      }
+
+      const confirmedTrades: ExecutedTrade[] = Array.isArray(json.trades) ? json.trades : [];
       let batchNetProfit = 0;
       let batchGasPaid = 0;
 
-      // Deduct gas upfront cleanly & execute all funded dual-slot trades concurrently across all blockchains
-      const executionResults = await Promise.allSettled(
-        fundedBatch.map(async (item, idx) => {
-          const { opp, slotIndex, decisionRecord, optGasResult, gasCostUSD } = item;
-          if (this.currentWalletBalanceUSDC >= gasCostUSD) {
-            this.currentWalletBalanceUSDC = +(this.currentWalletBalanceUSDC - gasCostUSD).toFixed(2);
-          } else {
-            const remaining = gasCostUSD - this.currentWalletBalanceUSDC;
-            this.currentWalletBalanceUSDC = 0;
-            this.hotGasReserveUSDC = Math.max(0, +(this.hotGasReserveUSDC - remaining).toFixed(2));
-          }
-          this.totalContinuousGasPaidUSD = +(this.totalContinuousGasPaidUSD + gasCostUSD).toFixed(2);
-          this.continuousTradeCount += 1;
-          const tradeSeq = this.continuousTradeCount;
+      for (const executedTrade of confirmedTrades) {
+        const netProfit = Number(executedTrade.netProfitUSDC) || 0;
+        const gasCostUSD = Number(executedTrade.gasCostUSDC || (executedTrade as any).gasCostUSD) || 0;
+        batchNetProfit = +(batchNetProfit + netProfit).toFixed(2);
+        batchGasPaid = +(batchGasPaid + gasCostUSD).toFixed(2);
+        this.totalContinuousGasPaidUSD = +(this.totalContinuousGasPaidUSD + gasCostUSD).toFixed(2);
+        this.continuousTradeCount += 1;
 
-          const uniqueTradeId = `EXEC-247-${Date.now()}-${idx}-S${slotIndex + 1}-${Math.random().toString(36).substring(2, 6)}`;
-          const gasTxRecord: GasTransactionRecord = {
-            id: `GAS-${uniqueTradeId}`,
-            walletAddress: this.walletAddress || DESIGNATED_BURNER_WALLET,
-            chain: opp.chain,
-            gasCostUSD,
-            remainingWalletBalanceUSDC: +this.currentWalletBalanceUSDC.toFixed(2),
-            tradeId: uniqueTradeId,
-            autoDeducted: true,
-            timestamp: new Date().toLocaleTimeString(),
-            note: `Simultaneous Gas Payment #${tradeSeq} [Slot ${slotIndex + 1}/2] for ${opp.chain} (MEV q bundle via ${decisionRecord.relays_used?.[0] || "Flashbots"})`,
-          };
-
-          recordGasDeductionInFirestore(gasTxRecord).catch((e) => {
-            if (e?.message?.includes("already exists") || e?.code === "already-exists") return;
-          });
-          this.gasCallbacks.forEach((cb) => cb(gasTxRecord));
-
-          // Concurrent private relay inclusion simulation
-          await new Promise((resolve) => setTimeout(resolve, 260 + idx * 12));
-
-          const loanAmount = Math.max(30000, decisionRecord.q_reconciled || decisionRecord.borrow_size_q_star || 30000);
-          const grossProfit = decisionRecord.gross_profit_usd || +((loanAmount * opp.spreadPercent) / 100).toFixed(2);
-          const netProfit = Math.max(+(loanAmount * 0.015).toFixed(2), decisionRecord.net_profit_usd || 0);
-
-          // Auto-Compound Hot Gas Reserve % when enabled (default 15%), remainder to Cold Protected Vault
-          const effectiveHotRatio = this.config.autoCompound
-            ? Math.max(0.01, Math.min(0.5, (this.config.autoCompoundGasPercent ?? 15) / 100))
-            : 0;
-          const hotRefuel = +(netProfit * effectiveHotRatio).toFixed(2);
-          const vaultSweep = +(netProfit - hotRefuel).toFixed(2);
-
-          if (this.config.autoSweepProfitsToVault) {
-            this.totalProtectedProfitsUSDC = +(this.totalProtectedProfitsUSDC + vaultSweep).toFixed(2);
-            this.hotGasReserveUSDC = +(this.hotGasReserveUSDC + hotRefuel).toFixed(2);
-            this.currentWalletBalanceUSDC = +(this.currentWalletBalanceUSDC + netProfit).toFixed(2);
-          } else {
-            this.hotGasReserveUSDC = +(this.hotGasReserveUSDC + hotRefuel).toFixed(2);
-            this.currentWalletBalanceUSDC = +(this.currentWalletBalanceUSDC + netProfit).toFixed(2);
-          }
-
-          const randomHashPart = Math.random().toString(16).substring(2, 10);
-          const txHash = `0x${randomHashPart}e9182374b6c47d81a980543210feac${Date.now().toString(16).substring(4)}${idx}`;
-          const primaryRelay = decisionRecord.relays_used?.[0] || "Flashbots Protect";
-
-          const executedTrade: ExecutedTrade = {
-            id: uniqueTradeId,
-            txHash,
-            blockNumber: 20689700 + Math.floor(Math.random() * 500) + idx,
-            timestamp: "Just now",
-            strategy: opp.strategy,
-            chain: opp.chain,
-            pair: opp.pair,
-            flashLoanAmount: loanAmount,
-            flashLoanProvider: opp.recommendedFlashLoanProvider || (opp as any).flashLoanProvider || "Aave v3",
-            grossProfitUSDC: grossProfit,
-            flashLoanFeeUSDC: decisionRecord.fees?.flash || +(grossProfit * 0.04).toFixed(2),
-            gasCostUSDC: gasCostUSD,
-            platformFeeUSDC: +(grossProfit * 0.05).toFixed(2),
-            netProfitUSDC: netProfit,
-            roiPercent: +((netProfit / loanAmount) * 100).toFixed(2),
-            executionLatencyMs: opp.executionLatencyMs || 14,
-            mevProtection: `${primaryRelay} Private Relay [Slot ${slotIndex + 1}/2 Parallel Multi-Chain Bundle]`,
-            pqcSignature: "CRYSTALS-Kyber-1024 [Lattice Signed Vault]",
-            status: "CONFIRMED",
-            routeSummary: `${opp.buyExchange} -> ${opp.sellExchange} (${opp.chain} · Trade ${slotIndex + 1}/2)`,
-          };
-
-          recordTradeInFirestore(executedTrade).catch(() => {});
-          this.tradeCallbacks.forEach((cb) => cb(executedTrade, gasCostUSD, this.currentWalletBalanceUSDC));
-          gasOptimizer.recordTradeSavings(optGasResult);
-
-          return { netProfit, gasCostUSD };
-        })
-      );
-
-      for (const res of executionResults) {
-        if (res.status === "fulfilled") {
-          batchNetProfit = +(batchNetProfit + res.value.netProfit).toFixed(2);
-          batchGasPaid = +(batchGasPaid + res.value.gasCostUSD).toFixed(2);
-        }
+        const gasTxRecord: GasTransactionRecord = {
+          id: `GAS-${executedTrade.id}`,
+          walletAddress: this.walletAddress || DESIGNATED_BURNER_WALLET,
+          chain: executedTrade.chain,
+          gasCostUSD,
+          remainingWalletBalanceUSDC: +this.currentWalletBalanceUSDC.toFixed(2),
+          tradeId: executedTrade.id,
+          autoDeducted: true,
+          timestamp: executedTrade.timestamp || new Date().toISOString(),
+          note: `Receipt-verified mainnet gas on ${executedTrade.chain} (${executedTrade.txHash.slice(0, 12)}...)`,
+        };
+        recordGasDeductionInFirestore(gasTxRecord).catch(() => {});
+        this.gasCallbacks.forEach((cb) => cb(gasTxRecord));
+        recordTradeInFirestore(executedTrade).catch(() => {});
+        this.tradeCallbacks.forEach((cb) => cb(executedTrade, gasCostUSD, this.currentWalletBalanceUSDC));
       }
 
+      if (typeof json.vaultSweepUSDC === "number") {
+        this.totalProtectedProfitsUSDC = +(this.totalProtectedProfitsUSDC + json.vaultSweepUSDC).toFixed(2);
+      }
+      if (typeof json.hotGasReserveAddedUSDC === "number") {
+        this.hotGasReserveUSDC = +(this.hotGasReserveUSDC + json.hotGasReserveAddedUSDC).toFixed(2);
+      }
       saveProfitVaultStateToFirestore(this.getVaultState()).catch(() => {});
       this.notifyVaultUpdated();
 
-      const gasSplitPct = this.config.autoCompound ? this.config.autoCompoundGasPercent : 0;
-      const vaultSplitPct = 100 - gasSplitPct;
       this.broadcastStatus(
-        `Simultaneous Batch Confirmed (${fundedBatch.length} trades = 2/chain × ${uniqueChainsInBatch.length} chains: ${chainsLabel})! Paid $${batchGasPaid.toFixed(2)} gas. +$${batchNetProfit.toLocaleString()} net profit (${vaultSplitPct}% Vault / ${gasSplitPct}% Gas Reserve).`,
+        confirmedTrades.length > 0
+          ? `Verified On-Chain Batch Confirmed (${confirmedTrades.length} trades). Paid $${batchGasPaid.toFixed(2)} gas. +$${batchNetProfit.toLocaleString()} net profit.`
+          : "No trades confirmed on-chain in this cycle.",
         true
       );
-    } catch (err) {
+    } catch (err: any) {
       console.error("Continuous auto trader execution error:", err);
-      this.broadcastStatus("Trade execution encountered RPC glitch, resuming parallel loop immediately...", true);
+      this.broadcastStatus(
+        `Execution halted safely: ${err?.message || "Backend RPC unreachable"}. No simulated profit credited.`,
+        false
+      );
+      this.stop();
     } finally {
       this.isProcessingTrade = false;
-      if (this.config.enabled && this.currentOpportunities.length > 0) {
-        setTimeout(() => {
-          if (this.config.enabled && !this.isProcessingTrade) {
-            this.evaluateAndExecute();
-          }
-        }, 1200);
-      }
     }
   }
 
@@ -478,8 +447,8 @@ class ContinuousAutoTrader {
   }
 
   public payGasAndTriggerTrading(amountUSD: number) {
-    this.currentWalletBalanceUSDC += amountUSD * 5;
-    this.hotGasReserveUSDC += amountUSD;
+    if (amountUSD <= 0) return;
+    this.hotGasReserveUSDC = +(this.hotGasReserveUSDC + amountUSD).toFixed(2);
     this.config.enabled = true;
     if (!this.timer) {
       this.start();

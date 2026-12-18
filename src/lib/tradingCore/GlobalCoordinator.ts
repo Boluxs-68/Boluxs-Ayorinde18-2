@@ -18,12 +18,13 @@ export const TRADES_PER_CHAIN = 2;
 
 export class GlobalCoordinator {
   private workers: Map<SupportedChainId, PerChainExecutionWorker> = new Map();
-  private isRunning: boolean = true;
+  private isRunning: boolean = false;
   private loopTimer: any = null;
   private recentTrades: ActiveConcurrentTrade[] = [];
   private totalVolumeExecutedUSD: number = 0;
   private totalNetProfitUSD: number = 0;
   private totalTradesCount: number = 0;
+  private failedRevertsAvoidedCount: number = 0;
   private listeners: Set<() => void> = new Set();
 
   constructor() {
@@ -31,9 +32,6 @@ export class GlobalCoordinator {
     (Object.keys(SUPPORTED_CHAINS_CONFIG) as SupportedChainId[]).forEach((chain) => {
       this.workers.set(chain, new PerChainExecutionWorker(chain));
     });
-
-    // Start background coordination loop (scans opportunities and triggers 2 concurrent unit trades per chain across all blockchains)
-    this.startAutonomousLoop();
   }
 
   public subscribe(listener: () => void) {
@@ -70,7 +68,7 @@ export class GlobalCoordinator {
       averageProfitPercentage: avgProfitPct,
       totalTradesExecuted: this.totalTradesCount,
       successfulAtomicRepayments: this.totalTradesCount,
-      failedRevertsAvoided: 14,
+      failedRevertsAvoided: this.failedRevertsAvoidedCount,
       activeChainsCount: this.workers.size,
       activeWorkers: activeWorkersRecord,
       circuitBreakerStatus: {
@@ -170,6 +168,20 @@ export class GlobalCoordinator {
     return batch;
   }
 
+  public recordRecordedTrade(trade: ActiveConcurrentTrade): void {
+    this.recentTrades.unshift(trade);
+    if (this.recentTrades.length > 100) this.recentTrades.pop();
+    this.totalVolumeExecutedUSD += trade.totalBorrowedUSD;
+    this.totalNetProfitUSD += trade.netProfitUSD;
+    this.totalTradesCount += 1;
+    this.notify();
+  }
+
+  public incrementRevertsAvoided(count: number = 1): void {
+    this.failedRevertsAvoidedCount += count;
+    this.notify();
+  }
+
   /**
    * Dispatches 2 concurrent unit trades per blockchain simultaneously across all eligible chains.
    */
@@ -195,23 +207,7 @@ export class GlobalCoordinator {
    */
   private startAutonomousLoop() {
     if (this.loopTimer) clearInterval(this.loopTimer);
-
-    this.loopTimer = setInterval(async () => {
-      if (!this.isRunning || riskEngine.isEmergencyPaused()) return;
-
-      try {
-        const opps = aiStrategyService.generateCandidateOpportunities();
-        const dualSlotBatch = this.selectDualSlotBatch(opps);
-        if (dualSlotBatch.length > 0) {
-          await Promise.allSettled(dualSlotBatch.map((opp) => this.executeOpportunity(opp, false)));
-        }
-      } catch (err) {
-        console.error("Global coordinator loop error:", err);
-      }
-    }, 4500);
-    if (this.loopTimer && typeof this.loopTimer.unref === "function") {
-      this.loopTimer.unref();
-    }
+    // Live execution is dispatched strictly via Cloud KMS or verified Web3 wallet signing (/api/execution/prepare-batch).
   }
 }
 

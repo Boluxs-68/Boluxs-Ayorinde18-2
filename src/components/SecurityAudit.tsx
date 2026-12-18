@@ -545,7 +545,7 @@ export const SecurityAudit: React.FC<SecurityAuditProps> = ({
                       <div className="space-y-1 text-[11px]">
                         <div className="flex justify-between">
                           <span className="text-gray-500">Protected Block Height:</span>
-                          <span className="text-white font-bold">{item.metadata.blockHeight || 20689890}</span>
+                          <span className="text-white font-bold">{item.metadata.blockHeight ? `#${item.metadata.blockHeight.toLocaleString()}` : "—"}</span>
                         </div>
                         <div className="flex justify-between">
                           <span className="text-gray-500">Affected Blockchains:</span>

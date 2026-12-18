@@ -611,10 +611,13 @@ class StrategyAndThreatEngine {
     return [...this.denyList];
   }
 
+  private denySeq = 0;
+
   public addToDenyList(item: Omit<OnChainDenyListItem, "id" | "detectedAt">): OnChainDenyListItem {
+    this.denySeq += 1;
     const newItem: OnChainDenyListItem = {
       ...item,
-      id: `deny-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+      id: `deny-${Date.now()}-${this.denySeq.toString(16)}`,
       detectedAt: new Date().toISOString(),
     };
     this.denyList.unshift(newItem);
